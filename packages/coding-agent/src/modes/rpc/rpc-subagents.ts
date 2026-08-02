@@ -1,7 +1,6 @@
-import * as fs from "node:fs/promises";
 import { isEnoent } from "@oh-my-pi/pi-utils";
 import type { FileEntry, SessionMessageEntry } from "../../session/session-entries";
-import { parseSessionEntries } from "../../session/session-loader";
+import { parseSessionEntries, withCoherentReadOnlyRange } from "../../session/session-loader";
 import {
 	type AgentProgress,
 	type SubagentEventPayload,
@@ -67,43 +66,61 @@ function addPruned(set: Set<string>, value: string, maxSize: number): void {
 
 export async function readRpcSubagentTranscript(sessionFile: string, fromByte = 0): Promise<RpcSubagentMessagesResult> {
 	let startByte = Number.isFinite(fromByte) ? Math.max(0, Math.trunc(fromByte)) : 0;
-	const file = Bun.file(sessionFile);
-	let size: number;
+	let reset = false;
+	let totalSize = 0;
+	let carry = "";
+	const parsed: FileEntry[] = [];
+	let parsedBytes = 0;
 	try {
-		({ size } = await fs.stat(sessionFile));
+		await withCoherentReadOnlyRange(
+			sessionFile,
+			(chunk, offset, size) => {
+				totalSize = Math.max(totalSize, offset + size);
+				if (offset + size <= startByte) return;
+				const begin = Math.max(0, startByte - offset);
+				carry += Buffer.from(chunk.subarray(begin)).toString("utf8");
+				if (Buffer.byteLength(carry, "utf8") > 256 * 1024) {
+					carry = carry.slice(carry.lastIndexOf("\n") + 1);
+				}
+				let newline = carry.indexOf("\n");
+				while (newline >= 0) {
+					const line = carry.slice(0, newline);
+					carry = carry.slice(newline + 1);
+					if (line.trim()) {
+						const lineEntries = parseSessionEntries(`${line}\n`);
+						for (const entry of lineEntries) {
+							parsed.push(entry);
+							parsedBytes += Buffer.byteLength(JSON.stringify(entry), "utf8");
+						}
+						while (parsed.length > MAX_RETAINED_TRANSCRIPT_REFERENCES || parsedBytes > 4 * 1024 * 1024) {
+							const removed = parsed.shift();
+							if (!removed) break;
+							parsedBytes -= Buffer.byteLength(JSON.stringify(removed), "utf8");
+						}
+					}
+					newline = carry.indexOf("\n");
+				}
+			},
+			{ maxBytes: 2 * 1024 * 1024 * 1024 },
+		);
 	} catch (err) {
 		if (!isEnoent(err)) throw err;
-		return {
-			sessionFile,
-			fromByte: startByte,
-			nextByte: startByte,
-			reset: false,
-			entries: [],
-			messages: [],
-		};
+		return { sessionFile, fromByte: startByte, nextByte: startByte, reset: false, entries: [], messages: [] };
 	}
-	let reset = false;
-	if (startByte > size) {
+	if (startByte > totalSize) {
 		startByte = 0;
 		reset = true;
 	}
-
-	const text = startByte >= size ? "" : await file.slice(startByte).text();
-	const lastNewline = text.lastIndexOf("\n");
-	const completeText = lastNewline >= 0 ? text.slice(0, lastNewline + 1) : "";
-	const entries = completeText.length > 0 ? parseSessionEntries(completeText) : [];
-	const nextByte = startByte + Buffer.byteLength(completeText, "utf8");
-
+	const messages = parsed.filter(isSessionMessageEntry).map(entry => entry.message);
 	return {
 		sessionFile,
 		fromByte: startByte,
-		nextByte,
+		nextByte: totalSize - Buffer.byteLength(carry, "utf8"),
 		reset,
-		entries,
-		messages: entries.filter(isSessionMessageEntry).map(entry => entry.message),
+		entries: parsed,
+		messages,
 	};
 }
-
 export class RpcSubagentRegistry {
 	#subagents = new Map<string, RpcSubagentSnapshot>();
 	#transcriptSessionFilesBySubagentId = new Map<string, string>();

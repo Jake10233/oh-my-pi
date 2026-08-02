@@ -1,6 +1,102 @@
 import { isDeepStrictEqual } from "node:util";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import type { RpcChunkFrame } from "./rpc-types";
+import type { RpcChunkFrame, RpcStartupErrorFrame } from "./rpc-types";
+
+const RPC_JSON_MAX_DEPTH = 64;
+const RPC_JSON_MAX_TOKENS = 250_000;
+export function scanRpcJson(text: string): void {
+	let index = 0;
+	let tokens = 0;
+	const fail = (message: string): never => {
+		throw new Error(`invalid rpc json: ${message}`);
+	};
+	const ws = () => {
+		while (index < text.length && /\s/.test(text[index]!)) index++;
+	};
+	const string = (): string => {
+		const start = index++;
+		let escaped = false;
+		while (index < text.length) {
+			const ch = text[index++]!;
+			if (escaped) {
+				escaped = false;
+				continue;
+			}
+			if (ch === "\\") {
+				escaped = true;
+				continue;
+			}
+			if (ch === '"') {
+				try {
+					return JSON.parse(text.slice(start, index)) as string;
+				} catch {
+					return fail("string");
+				}
+			}
+			if (ch < " ") return fail("control");
+		}
+		return fail("unterminated string");
+	};
+	const value = (depth: number): void => {
+		if (++tokens > RPC_JSON_MAX_TOKENS) fail("token limit");
+		if (depth > RPC_JSON_MAX_DEPTH) fail("depth limit");
+		ws();
+		const ch = text[index];
+		if (ch === '"') {
+			string();
+			return;
+		}
+		if (ch === "{") {
+			index++;
+			ws();
+			const seen = new Set<string>();
+			if (text[index] === "}") {
+				index++;
+				return;
+			}
+			while (true) {
+				ws();
+				if (text[index] !== '"') fail("object key");
+				const key = string();
+				if (seen.has(key)) fail("duplicate key");
+				seen.add(key);
+				ws();
+				if (text[index++] !== ":") fail("colon");
+				value(depth + 1);
+				ws();
+				if (text[index] === "}") {
+					index++;
+					return;
+				}
+				if (text[index++] !== ",") fail("comma");
+			}
+		}
+		if (ch === "[") {
+			index++;
+			ws();
+			if (text[index] === "]") {
+				index++;
+				return;
+			}
+			while (true) {
+				value(depth + 1);
+				ws();
+				if (text[index] === "]") {
+					index++;
+					return;
+				}
+				if (text[index++] !== ",") fail("comma");
+			}
+		}
+		const match = /^(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)/.exec(text.slice(index));
+		const token = match?.[0];
+		if (!token) throw new Error("invalid rpc json: value");
+		index += token.length;
+	};
+	value(0);
+	ws();
+	if (index !== text.length) fail("trailing data");
+}
 
 /** Maximum UTF-8 size of one newline-delimited RPC frame, including the newline. */
 export const MAX_RPC_FRAME_BYTES = 1024 * 1024;
@@ -8,8 +104,6 @@ export const MAX_RPC_FRAME_BYTES = 1024 * 1024;
 export const MAX_RPC_REASSEMBLED_BYTES = 64 * 1024 * 1024;
 
 const RPC_CHUNK_PAYLOAD_BYTES = 256 * 1024;
-
-export type RpcProtocolVersion = 1 | 2;
 
 interface PendingRpcChunks {
 	chunkId: string;
@@ -117,7 +211,39 @@ function* encodeChunkedRpcFrames(frame: object, json: string, chunkId: string): 
 }
 
 function isRpcChunkFrame(value: unknown): value is RpcChunkFrame {
-	return isRecord(value) && value.type === "rpc_chunk";
+	return (
+		isRecord(value) &&
+		value.type === "rpc_chunk" &&
+		Object.keys(value).every(
+			key =>
+				key === "type" ||
+				key === "chunkId" ||
+				key === "index" ||
+				key === "count" ||
+				key === "byteLength" ||
+				key === "data",
+		)
+	);
+}
+
+export function isRpcStartupErrorFrame(value: unknown): value is RpcStartupErrorFrame {
+	if (!isRecord(value) || value.type !== "startup_error" || value.protocolVersion !== 2) return false;
+	if (Object.keys(value).some(key => key !== "type" && key !== "protocolVersion" && key !== "error")) return false;
+	if (!isRecord(value.error) || value.error.code !== "conversation_in_use") return false;
+	if (
+		Object.keys(value.error).some(
+			key => key !== "code" && key !== "message" && key !== "sessionPath" && key !== "ownerPid",
+		)
+	)
+		return false;
+	return (
+		typeof value.error.message === "string" &&
+		value.error.message.length > 0 &&
+		typeof value.error.sessionPath === "string" &&
+		value.error.sessionPath.length > 0 &&
+		(value.error.ownerPid === undefined ||
+			(Number.isSafeInteger(value.error.ownerPid) && (value.error.ownerPid as number) > 0))
+	);
 }
 
 function decodeBase64(data: unknown): Buffer {
@@ -140,6 +266,8 @@ export class RpcFrameDecoder {
 		if (!isRpcChunkFrame(value)) {
 			if (this.#pending) throw new Error("rpc chunk sequence interrupted");
 			if (!isRecord(value)) throw new Error("rpc frame must be an object");
+			if (value.type === "startup_error" && !isRpcStartupErrorFrame(value))
+				throw new Error("invalid rpc startup_error frame");
 			return value;
 		}
 		const { chunkId, index, count, byteLength } = value;
@@ -166,6 +294,7 @@ export class RpcFrameDecoder {
 			this.#pending = { chunkId, count, byteLength, nextIndex: 0, chunks: [], receivedBytes: 0 };
 		}
 		const pending = this.#pending;
+		if (!pending) throw new Error("rpc chunk sequence missing");
 		if (
 			pending.chunkId !== chunkId ||
 			pending.count !== count ||
@@ -182,10 +311,67 @@ export class RpcFrameDecoder {
 
 		this.#pending = undefined;
 		const decoded = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(pending.chunks));
+		scanRpcJson(decoded);
 		const frame: unknown = JSON.parse(decoded);
 		if (!isRecord(frame)) throw new Error("rpc frame must be an object");
+		if (frame.type === "startup_error" && !isRpcStartupErrorFrame(frame))
+			throw new Error("invalid rpc startup_error frame");
+		if (frame.type === "ready" && frame.protocolVersion !== 2) throw new Error("unsupported rpc protocol version");
 		return frame;
 	}
+}
+
+/**
+ * Reads newline-delimited RPC input while keeping physical-line buffering bounded.
+ * Oversized lines are represented by a max+1 sentinel and never parsed.
+ */
+export async function* readBoundedRpcLines(
+	input: AsyncIterable<Uint8Array> | ReadableStream<Uint8Array>,
+	maxBytes = MAX_RPC_FRAME_BYTES,
+): AsyncGenerator<Uint8Array> {
+	const source =
+		Symbol.asyncIterator in input
+			? (input as AsyncIterable<Uint8Array>)
+			: (async function* () {
+					const reader = (input as ReadableStream<Uint8Array>).getReader();
+					try {
+						while (true) {
+							const next = await reader.read();
+							if (next.done) return;
+							yield next.value;
+						}
+					} finally {
+						reader.releaseLock();
+					}
+				})();
+	let pending = Buffer.alloc(0);
+	let oversized = false;
+	for await (const chunk of source) {
+		let offset = 0;
+		while (offset < chunk.byteLength) {
+			const newline = chunk.indexOf(10, offset);
+			const end = newline < 0 ? chunk.byteLength : newline;
+			const part = Buffer.from(chunk.subarray(offset, end));
+			if (!oversized) {
+				if (pending.byteLength + part.byteLength > maxBytes) {
+					yield Buffer.alloc(maxBytes + 1);
+					pending = Buffer.alloc(0);
+					oversized = true;
+				} else {
+					pending = Buffer.concat([pending, part]);
+				}
+			}
+			if (newline >= 0) {
+				if (!oversized) yield pending;
+				pending = Buffer.alloc(0);
+				oversized = false;
+				offset = newline + 1;
+			} else {
+				offset = end;
+			}
+		}
+	}
+	if (!oversized && pending.byteLength > 0) yield pending;
 }
 
 function compactTerminalFrame(
@@ -262,13 +448,7 @@ export function encodeRpcFrame(frame: object, streamedMessageCount = 0, streamed
 /** Stateful encoder that tracks which messages a client has already received. */
 export class RpcFrameEncoder {
 	#streamedMessages: unknown[] = [];
-	#protocolVersion: RpcProtocolVersion = 1;
 	#chunkCounter = 0;
-
-	setProtocolVersion(version: number): void {
-		if (version !== 1 && version !== 2) throw new Error(`Unsupported RPC protocol version: ${version}`);
-		this.#protocolVersion = version;
-	}
 
 	/**
 	 * Encode one logical frame into physical JSONL lines. Encoder bookkeeping runs
@@ -281,7 +461,7 @@ export class RpcFrameEncoder {
 		const json = JSON.stringify(frame);
 		let frames: Iterable<string>;
 		let singleFrame: string | undefined;
-		if (this.#protocolVersion === 2 && serializedFrameBytes(json) > MAX_RPC_FRAME_BYTES) {
+		if (serializedFrameBytes(json) > MAX_RPC_FRAME_BYTES) {
 			const compacted = compactTerminalFrame(frame, this.#streamedMessages.length, this.#streamedMessages);
 			// Reuse the original serialization when compaction was a no-op.
 			const compactedJson = compacted === frame ? json : JSON.stringify(compacted);
@@ -297,12 +477,11 @@ export class RpcFrameEncoder {
 		}
 		if (!isRecord(frame)) return frames;
 		if (frame.type === "message_end") {
-			const snapshot =
-				this.#protocolVersion === 2 && Object.hasOwn(frame, "message")
-					? { message: jsonSnapshot(frame.message) }
-					: singleFrame !== undefined
-						? encodedMessageSnapshot(singleFrame)
-						: undefined;
+			const snapshot = Object.hasOwn(frame, "message")
+				? { message: jsonSnapshot(frame.message) }
+				: singleFrame !== undefined
+					? encodedMessageSnapshot(singleFrame)
+					: undefined;
 			if (snapshot) this.#streamedMessages.push(snapshot.message);
 		} else if (frame.type === "agent_end" && frame.willContinue !== true) this.#streamedMessages = [];
 		return frames;

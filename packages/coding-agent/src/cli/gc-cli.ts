@@ -1,13 +1,19 @@
 import { Database } from "bun:sqlite";
+import { createWriteStream, constants as fsConstants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { gunzipSync, gzipSync } from "node:zlib";
+import { pipeline } from "node:stream/promises";
+import { createGzip, gunzipSync } from "node:zlib";
 import { getAgentDir, getBlobsDir, getHistoryDbPath, getModelDbPath, getSessionsDir } from "@oh-my-pi/pi-utils";
 import { Settings } from "../config/settings";
 import { getDefault } from "../config/settings-schema";
 import { BLOB_HASH_RE } from "../session/blob-store";
+import { isSessionInUseError } from "../session/session-errors";
 import { listSessionsReadOnly, type SessionInfo, type SessionStatus } from "../session/session-listing";
+import { withCoherentReadOnlyRange } from "../session/session-loader";
 import { FileSessionStorage } from "../session/session-storage";
+import { acquireSessionTreeLeases, type SessionTreeLeaseSet } from "../session/session-tree-leases";
+import { SessionWriterLease } from "../session/session-writer-lease";
 
 const BLOB_FILE_RE = /^([a-f0-9]{64})(?:\.[A-Za-z0-9][A-Za-z0-9._-]{0,31})?$/;
 const BLOB_REF_RE = /\bblob:sha256:([a-f0-9]{64})\b/gi;
@@ -20,6 +26,8 @@ const GC_WRITE_GRACE_MS = 5 * 60_000;
 const SESSION_SUFFIX = ".jsonl";
 const COMPRESSED_SESSION_SUFFIX = ".jsonl.gz";
 const GC_LOCK_BREAKER_SUFFIX = ".break";
+const MAX_BLOB_SCAN_COMPRESSED_BYTES = 32 * 1024 * 1024;
+const MAX_BLOB_SCAN_DECOMPRESSED_BYTES = 64 * 1024 * 1024;
 
 export interface GcCommandFlags {
 	apply?: boolean;
@@ -96,6 +104,8 @@ interface ArchiveCandidate {
 	relativePath: string;
 	destinationPath: string;
 }
+// Deliberately process-lifetime: ambiguous archive state must keep every permit held.
+const indeterminateArchiveLeaseReleases = new Set<() => void>();
 
 interface ResolvedGcOptions {
 	apply: boolean;
@@ -210,7 +220,6 @@ async function statIfPresent(target: string) {
 		throw error;
 	}
 }
-
 async function readTextIfPresent(file: string): Promise<string> {
 	try {
 		if (file.endsWith(COMPRESSED_SESSION_SUFFIX)) {
@@ -221,6 +230,94 @@ async function readTextIfPresent(file: string): Promise<string> {
 		if (codeOf(error) === "ENOENT") return "";
 		throw error;
 	}
+}
+
+function addBlobRefs(value: unknown, hashes: Set<string>): void {
+	if (typeof value === "string") {
+		for (const match of value.matchAll(BLOB_REF_RE)) {
+			const hash = match[1]?.toLowerCase();
+			if (hash && BLOB_HASH_RE.test(hash)) hashes.add(hash);
+		}
+		return;
+	}
+	if (Array.isArray(value)) {
+		for (const item of value) addBlobRefs(item, hashes);
+		return;
+	}
+	if (value && typeof value === "object") for (const item of Object.values(value)) addBlobRefs(item, hashes);
+}
+
+async function scanJsonlReferences(file: string, hashes: Set<string>): Promise<void> {
+	let carry = "";
+	const decoder = new TextDecoder("utf-8", { fatal: true });
+	await withCoherentReadOnlyRange(
+		file,
+		chunk => {
+			carry += decoder.decode(chunk, { stream: true });
+			let newline = carry.indexOf("\n");
+			while (newline >= 0) {
+				const line = carry.slice(0, newline);
+				carry = carry.slice(newline + 1);
+				if (line.trim()) addBlobRefs(JSON.parse(line), hashes);
+				newline = carry.indexOf("\n");
+			}
+		},
+		{ maxBytes: MAX_BLOB_SCAN_DECOMPRESSED_BYTES },
+	);
+	carry += decoder.decode();
+}
+
+async function scanCompressedJsonlReferences(file: string, hashes: Set<string>): Promise<void> {
+	const before = await fs.stat(file);
+	if (!before.isFile() || before.nlink !== 1 || before.size > MAX_BLOB_SCAN_COMPRESSED_BYTES)
+		throw new Error("compressed journal is ambiguous or too large");
+	const compressed = await Bun.file(file).bytes();
+	const text = new TextDecoder("utf-8", { fatal: true }).decode(
+		gunzipSync(compressed, { maxOutputLength: MAX_BLOB_SCAN_DECOMPRESSED_BYTES }),
+	);
+	const after = await fs.stat(file);
+	if (after.ino !== before.ino || after.size !== before.size || after.mtimeMs !== before.mtimeMs)
+		throw new Error("compressed journal changed during scan");
+	for (const line of text.split("\n")) if (line.trim()) addBlobRefs(JSON.parse(line), hashes);
+}
+
+async function collectReferencedBlobHashes(
+	sessionRoots: string[],
+): Promise<{ hashes: Set<string>; safe: boolean; errors: string[] }> {
+	const hashes = new Set<string>();
+	const errors: string[] = [];
+	for (const root of sessionRoots) {
+		let files: string[];
+		try {
+			files = [
+				...(await collectJsonlFiles(root)),
+				...(await collectCompressedJsonlFiles(root)),
+				...(await collectBackupJsonlFiles(root)),
+			];
+		} catch (error) {
+			if (codeOf(error) !== "ENOENT") errors.push(`${root}: ${errorMessage(error)}`);
+			continue;
+		}
+		for (const file of files)
+			try {
+				if (file.endsWith(COMPRESSED_SESSION_SUFFIX)) await scanCompressedJsonlReferences(file, hashes);
+				else await scanJsonlReferences(file, hashes);
+			} catch (error) {
+				errors.push(`${file}: ${errorMessage(error)}`);
+			}
+		try {
+			const after = [
+				...(await collectJsonlFiles(root)),
+				...(await collectCompressedJsonlFiles(root)),
+				...(await collectBackupJsonlFiles(root)),
+			].sort();
+			if (after.length !== files.length || after.some((file, index) => file !== files.slice().sort()[index]))
+				errors.push(`${root}: journal set changed during scan`);
+		} catch (error) {
+			if (codeOf(error) !== "ENOENT") errors.push(`${root}: ${errorMessage(error)}`);
+		}
+	}
+	return { hashes, safe: errors.length === 0, errors };
 }
 
 async function collectJsonlFiles(root: string): Promise<string[]> {
@@ -256,25 +353,6 @@ async function collectBackupJsonlFiles(root: string): Promise<string[]> {
 	}
 }
 
-async function collectReferencedBlobHashes(sessionRoots: string[]): Promise<Set<string>> {
-	const hashes = new Set<string>();
-	for (const root of sessionRoots) {
-		const files = [
-			...(await collectJsonlFiles(root)),
-			...(await collectCompressedJsonlFiles(root)),
-			...(await collectBackupJsonlFiles(root)),
-		];
-		for (const file of files) {
-			const text = await readTextIfPresent(file);
-			for (const match of text.matchAll(BLOB_REF_RE)) {
-				const hash = match[1]?.toLowerCase();
-				if (hash && BLOB_HASH_RE.test(hash)) hashes.add(hash);
-			}
-		}
-	}
-	return hashes;
-}
-
 async function collectBlobCandidates(blobDir: string): Promise<BlobCandidate[]> {
 	let entries: string[];
 	try {
@@ -305,7 +383,8 @@ async function collectBlobCandidates(blobDir: string): Promise<BlobCandidate[]> 
 async function runBlobGc(options: ResolvedGcOptions, archiveSessionsRoot: string): Promise<BlobGcResult> {
 	const blobDir = getBlobsDir(options.agentDir);
 	const sessionsRoot = getSessionsDir(options.agentDir);
-	const referenced = await collectReferencedBlobHashes([sessionsRoot, archiveSessionsRoot]);
+	const referenceScan = await collectReferencedBlobHashes([sessionsRoot, archiveSessionsRoot]);
+	const referenced = referenceScan.hashes;
 	const candidates = await collectBlobCandidates(blobDir);
 	const result: BlobGcResult = {
 		referenced: referenced.size,
@@ -313,7 +392,7 @@ async function runBlobGc(options: ResolvedGcOptions, archiveSessionsRoot: string
 		wouldDelete: 0,
 		deleted: 0,
 		bytes: 0,
-		errors: [],
+		errors: [...referenceScan.errors],
 	};
 
 	const deleteBeforeMs = Date.now() - GC_WRITE_GRACE_MS;
@@ -322,7 +401,7 @@ async function runBlobGc(options: ResolvedGcOptions, archiveSessionsRoot: string
 		if (candidate.mtimeMs > deleteBeforeMs) continue;
 		result.wouldDelete += candidate.paths.length;
 		result.bytes += candidate.bytes;
-		if (!options.apply) continue;
+		if (!options.apply || !referenceScan.safe) continue;
 		for (const file of candidate.paths) {
 			try {
 				await fs.unlink(file);
@@ -462,9 +541,15 @@ async function gzipSessionFile(source: string, destination: string): Promise<voi
 	await fs.mkdir(path.dirname(destination), { recursive: true });
 	const tempPath = `${destination}.${process.pid}.${Date.now()}.tmp`;
 	let renamed = false;
+	let sourceHandle: fs.FileHandle | undefined;
 	try {
-		const compressed = gzipSync(await Bun.file(source).bytes(), { level: 9 });
-		await Bun.write(tempPath, compressed);
+		sourceHandle = await fs.open(source, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+		const sourceStat = await sourceHandle.stat();
+		if (!sourceStat.isFile() || sourceStat.nlink !== 1) {
+			throw new Error(`archive source is not a regular single-link file: ${source}`);
+		}
+		const output = createWriteStream(tempPath, { flags: "wx", mode: 0o600 });
+		await pipeline(sourceHandle.createReadStream({ autoClose: false, start: 0 }), createGzip({ level: 9 }), output);
 		await fs.rename(tempPath, destination);
 		renamed = true;
 		await fs.unlink(source);
@@ -472,6 +557,8 @@ async function gzipSessionFile(source: string, destination: string): Promise<voi
 		await fs.rm(tempPath, { force: true });
 		if (renamed) await fs.rm(destination, { force: true });
 		throw error;
+	} finally {
+		await sourceHandle?.close();
 	}
 }
 
@@ -503,6 +590,7 @@ async function moveSessionWithArtifacts(candidate: ArchiveCandidate): Promise<vo
 			moved.push({ source: sourceArtifacts, destination: destArtifacts });
 		}
 	} catch (error) {
+		const rollbackErrors: Error[] = [];
 		for (const move of moved.reverse()) {
 			try {
 				if (move.compressed) {
@@ -510,11 +598,78 @@ async function moveSessionWithArtifacts(candidate: ArchiveCandidate): Promise<vo
 				} else {
 					await movePath(move.destination, move.source);
 				}
-			} catch {
-				// Preserve the original failure; rollback failure is reported by the next scan.
+			} catch (rollbackError) {
+				rollbackErrors.push(rollbackError instanceof Error ? rollbackError : new Error(String(rollbackError)));
 			}
 		}
+		if (rollbackErrors.length > 0) {
+			throw new AggregateError(
+				[error, ...rollbackErrors],
+				"Archive persistence is indeterminate after rollback failure",
+			);
+		}
 		throw error;
+	}
+}
+async function revalidateArchiveCandidate(
+	candidate: ArchiveCandidate,
+	sessionsRoot: string,
+	archiveBeforeMs: number,
+): Promise<SessionInfo | "active"> {
+	const sourcePath = path.resolve(candidate.session.path);
+	const storage = new FileSessionStorage();
+	const current = (await listSessionsReadOnly(path.dirname(sourcePath), storage)).find(
+		session => path.resolve(session.path) === sourcePath,
+	);
+	if (!current || current.id !== candidate.session.id) {
+		throw new Error(`archive candidate changed: ${candidate.session.path}`);
+	}
+	if (current.status && ACTIVE_STATUSES.has(current.status)) return "active";
+	if (current.modified.getTime() > archiveBeforeMs) return "active";
+	if (await hasLiveNestedSessions(current, archiveBeforeMs)) return "active";
+	const relativePath = path.relative(sessionsRoot, sourcePath);
+	if (relativePath.startsWith("..") || path.isAbsolute(relativePath)) {
+		throw new Error(`archive candidate escaped sessions root: ${candidate.session.path}`);
+	}
+	return current;
+}
+
+async function archiveCandidateWithLeases(
+	candidate: ArchiveCandidate,
+	sessionsRoot: string,
+	archiveBeforeMs: number,
+): Promise<"archived" | "skipped-active"> {
+	// Acquire source and every mapped destination journal before any archive.
+	let treeLeases: SessionTreeLeaseSet | undefined;
+	let destinationLease: SessionWriterLease | undefined;
+	let retainLeases = false;
+	try {
+		const destinationSession = candidate.destinationPath.endsWith(".gz")
+			? candidate.destinationPath.slice(0, -".gz".length)
+			: candidate.destinationPath;
+		destinationLease = SessionWriterLease.acquire(candidate.destinationPath);
+		treeLeases = acquireSessionTreeLeases(candidate.session.path, destinationSession);
+		const current = await revalidateArchiveCandidate(candidate, sessionsRoot, archiveBeforeMs);
+		if (current === "active") return "skipped-active";
+		await moveSessionWithArtifacts({
+			...candidate,
+			session: current,
+			destinationPath: destinationLease.canonicalPath,
+		});
+		return "archived";
+	} catch (error) {
+		if (isSessionInUseError(error)) return "skipped-active";
+		if (error instanceof AggregateError && (treeLeases || destinationLease)) {
+			retainLeases = true;
+			if (treeLeases) indeterminateArchiveLeaseReleases.add(() => treeLeases?.release());
+			if (destinationLease) indeterminateArchiveLeaseReleases.add(() => destinationLease?.release());
+		}
+		throw error;
+	} finally {
+		if (!retainLeases) {
+			treeLeases?.release();
+			destinationLease?.release();
+		}
 	}
 }
 
@@ -653,7 +808,11 @@ async function runArchiveGc(options: ResolvedGcOptions, archiveRoot: string): Pr
 	const archivedSessionIds: string[] = [];
 	for (const candidate of candidates) {
 		try {
-			await moveSessionWithArtifacts(candidate);
+			const outcome = await archiveCandidateWithLeases(candidate, sessionsRoot, archiveBeforeMs);
+			if (outcome === "skipped-active") {
+				result.skippedActive += 1;
+				continue;
+			}
 			result.archived += 1;
 			archivedSessionIds.push(candidate.session.id);
 		} catch (error) {

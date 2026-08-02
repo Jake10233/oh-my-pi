@@ -18,6 +18,7 @@ import { COLLAB_PROTO, type CollabFrame, parseCollabLink } from "@oh-my-pi/pi-co
 import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { attachCollabCore } from "./helpers/core-fake";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
 
 // In-memory transport: shared FakeWebSocket + InMemoryRelay harness (see
@@ -61,7 +62,7 @@ function makeHostContext(snapshot: SizedSnapshot): InteractiveModeContext {
 			getSessionId: () => snapshot.header.id,
 			getCwd: () => snapshot.header.cwd,
 			snapshotForReplication: () => snapshot,
-			onEntryAppended: undefined,
+			subscribeEntryAppended: () => () => {},
 		},
 		session: {
 			isStreaming: false,
@@ -84,6 +85,12 @@ function makeHostContext(snapshot: SizedSnapshot): InteractiveModeContext {
 		showStatus: () => {},
 		collabHost: undefined,
 	};
+	attachCollabCore(ctx.session as unknown as Record<string, unknown>, {
+		sessionId: snapshot.header.id,
+		header: snapshot.header,
+		history: { entries: snapshot.entries },
+		state: { streaming: false, aborting: false, queuedMessageCount: 0 },
+	});
 	return ctx as unknown as InteractiveModeContext;
 }
 

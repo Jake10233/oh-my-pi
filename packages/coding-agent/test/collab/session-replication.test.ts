@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { isBlobRef } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { loadSessionReadOnly } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
@@ -22,10 +23,10 @@ afterEach(async () => {
 const BIG_IMAGE_B64 = Buffer.alloc(4096, 7).toString("base64");
 
 describe("SessionManager collab replication", () => {
-	it("onEntryAppended receives the in-memory entry with inline image data while the persisted line externalizes it", async () => {
+	it("entry subscription receives the in-memory entry with inline image data while the persisted line externalizes it", async () => {
 		const { manager } = makeManager();
 		const captured: SessionEntry[] = [];
-		manager.onEntryAppended = entry => captured.push(entry);
+		manager.subscribeEntryAppended(entry => captured.push(entry));
 
 		manager.appendMessage({
 			role: "user",
@@ -56,11 +57,35 @@ describe("SessionManager collab replication", () => {
 
 	it("swallows hook failures so persistence is never broken by a broadcast error", () => {
 		const { manager } = makeManager();
-		manager.onEntryAppended = () => {
+		manager.subscribeEntryAppended(() => {
 			throw new Error("socket exploded");
-		};
+		});
 		const id = manager.appendMessage({ role: "user", content: "still works", timestamp: Date.now() });
 		expect(manager.getEntry(id)?.id).toBe(id);
+	});
+
+	it("fans out notifications with snapshot semantics despite failing observers", () => {
+		const { manager } = makeManager();
+		const events: string[] = [];
+		let removeSecond: (() => void) | undefined;
+		let addedThird = false;
+		const first = manager.subscribeEntryAppended(() => {
+			events.push("first");
+			removeSecond?.();
+			if (!addedThird) {
+				addedThird = true;
+				manager.subscribeEntryAppended(() => events.push("third"));
+			}
+			throw new Error("sync observer failure");
+		});
+		removeSecond = manager.subscribeEntryAppended(() => events.push("second"));
+		manager.subscribeEntryAppended(() => Promise.reject(new Error("async observer failure")) as never);
+
+		manager.appendMessage({ role: "user", content: "one", timestamp: Date.now() });
+		manager.appendMessage({ role: "user", content: "two", timestamp: Date.now() });
+
+		expect(events).toEqual(["first", "second", "first", "third"]);
+		first();
 	});
 
 	it("ingestReplicatedEntry preserves foreign ids and advances the leaf", async () => {
@@ -85,10 +110,9 @@ describe("SessionManager collab replication", () => {
 		await manager.rewriteEntries();
 		const file = manager.getSessionFile();
 		if (!file) throw new Error("expected a persisted session file");
-		const { manager: loaded } = makeManager();
-		await loaded.setSessionFile(file);
-		expect(loaded.getEntry("feed0001")?.parentId).toBe(rootId);
-		expect(loaded.getEntry(nextId)?.parentId).toBe("feed0001");
+		const loaded = await loadSessionReadOnly(file);
+		expect(loaded.entries.find(entry => entry.id === "feed0001")?.parentId).toBe(rootId);
+		expect(loaded.entries.find(entry => entry.id === nextId)?.parentId).toBe("feed0001");
 	});
 
 	it("snapshotForReplication deep-copies entries and preserves the header identity", () => {

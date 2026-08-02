@@ -19,6 +19,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { normalizeCustomMessagePayload } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage, type WriteTextAtomicOptions } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { canonicalSessionIdentity } from "@oh-my-pi/pi-coding-agent/session/session-writer-lease";
 import { VIBE_TOOL_NAMES } from "@oh-my-pi/pi-coding-agent/tools/vibe";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
@@ -65,7 +66,7 @@ class ExitFaultStorage extends FileSessionStorage {
 		suffixBytes: number,
 	): Promise<[string, string]> {
 		const gate = this.#readGate;
-		if (gate?.filePath === filePath) {
+		if (gate && canonicalSessionIdentity(gate.filePath).lockKey === canonicalSessionIdentity(filePath).lockKey) {
 			this.#readGate = undefined;
 			gate.started.resolve();
 			await gate.release.promise;

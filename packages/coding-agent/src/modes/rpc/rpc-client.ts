@@ -4,6 +4,7 @@
  * Spawns the agent in RPC mode and provides a typed API for all operations.
  */
 
+import { randomUUID } from "node:crypto";
 import { isPromise } from "node:util/types";
 import type { AgentEvent, AgentMessage, AgentToolResult, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
@@ -12,13 +13,9 @@ import { isRecord, ptree, readJsonl } from "@oh-my-pi/pi-utils";
 import type { FileSink } from "bun";
 import type { BashResult } from "../../exec/bash-executor";
 import type { AgentSessionEvent, SessionStats } from "../../session/agent-session";
-import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameDecoder, type RpcProtocolVersion } from "./rpc-frame";
-import {
-	RPC_MESSAGES_PAGE_BUSY_ERROR,
-	RPC_MESSAGES_PAGE_STALE_ERROR,
-	type RpcMessagesPage,
-	type RpcMessagesPageOptions,
-} from "./rpc-messages";
+import { SessionInUseError } from "../../session/session-errors";
+import { isRpcStartupErrorFrame, MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameDecoder } from "./rpc-frame";
+import type { RpcMessagesPage, RpcMessagesPageOptions } from "./rpc-messages";
 import type {
 	RpcAvailableCommandsUpdateFrame,
 	RpcAvailableSlashCommand,
@@ -31,6 +28,9 @@ import type {
 	RpcHostToolDefinition,
 	RpcHostToolResult,
 	RpcHostToolUpdate,
+	RpcIntentId,
+	RpcIntentStatusResult,
+	RpcPromptResultFrame,
 	RpcResponse,
 	RpcSessionState,
 	RpcSubagentEventFrame,
@@ -40,12 +40,6 @@ import type {
 	RpcSubagentSnapshot,
 	RpcSubagentSubscriptionLevel,
 } from "./rpc-types";
-
-/** Distributive Omit that works with union types */
-type DistributiveOmit<T, K extends keyof T> = T extends unknown ? Omit<T, K> : never;
-
-/** RpcCommand without the id field (for internal send) */
-type RpcCommandBody = DistributiveOmit<RpcCommand, "id">;
 
 export interface RpcClientOptions {
 	/** Path to the CLI entry point (default: searches for dist/cli.js) */
@@ -65,6 +59,10 @@ export interface RpcClientOptions {
 	/** Custom tools owned by the embedding host and exposed over the RPC transport */
 	customTools?: RpcClientCustomTool[];
 }
+
+/** RpcCommand without the transport request id. */
+type DistributiveOmit<T, K extends keyof T> = T extends unknown ? Omit<T, K> : never;
+type RpcCommandBody = DistributiveOmit<RpcCommand, "id">;
 
 export type ModelInfo = Pick<Model, "provider" | "id" | "contextWindow" | "reasoning" | "thinking">;
 
@@ -143,15 +141,12 @@ function isRpcResponse(value: unknown): value is RpcResponse {
 	}
 	return true;
 }
+function isRpcPromptResultFrame(value: unknown): value is RpcPromptResultFrame {
+	return isRecord(value) && value.type === "prompt_result" && typeof value.intentId === "string";
+}
 
-function supportsRpcProtocolV2(value: Record<string, unknown>): boolean {
-	return (
-		value.type === "ready" &&
-		Array.isArray(value.supportedProtocolVersions) &&
-		value.supportedProtocolVersions.includes(2) &&
-		value.maxFrameBytes === MAX_RPC_FRAME_BYTES &&
-		value.maxReassembledFrameBytes === MAX_RPC_REASSEMBLED_BYTES
-	);
+export function createRpcIntentId(): RpcIntentId {
+	return randomUUID() as RpcIntentId;
 }
 
 function isAgentEvent(value: unknown): value is AgentEvent {
@@ -230,14 +225,6 @@ export class RpcCommandError extends Error {
 	}
 }
 
-/** True when a high-level `getMessages()` drain should discard partial pages and fall back to `get_messages`. */
-function isPageFallbackError(error: unknown): boolean {
-	if (!(error instanceof Error)) return false;
-	if (error instanceof RpcCommandError && (error.code === "session_busy" || error.code === "stale_cursor"))
-		return true;
-	return error.message === RPC_MESSAGES_PAGE_BUSY_ERROR || error.message === RPC_MESSAGES_PAGE_STALE_ERROR;
-}
-
 // ============================================================================
 // RPC Client
 // ============================================================================
@@ -251,12 +238,18 @@ export class RpcClient {
 	#subagentProgressListeners = new Set<RpcSubagentProgressListener>();
 	#subagentEventListeners = new Set<RpcSubagentEventListener>();
 	#availableCommandsUpdateListeners = new Set<RpcAvailableCommandsUpdateListener>();
-	#pendingRequests: Map<string, { resolve: (response: RpcResponse) => void; reject: (error: Error) => void }> =
-		new Map();
+	#pendingRequests: Map<
+		string,
+		{
+			resolve: (response: RpcResponse | RpcPromptResultFrame) => void;
+			reject: (error: Error) => void;
+			command: string;
+			intentId?: RpcIntentId;
+		}
+	> = new Map();
 	#customTools: RpcClientCustomTool[] = [];
 	#pendingHostToolCalls = new Map<string, { controller: AbortController }>();
 	#requestId = 0;
-	#protocolVersion: RpcProtocolVersion = 1;
 	#extensionUiListeners: Set<(req: RpcExtensionUIRequest) => void> = new Set();
 	#abortController = new AbortController();
 
@@ -281,7 +274,6 @@ export class RpcClient {
 		// Mint a fresh controller so a previous stop()'s abort does not
 		// short-circuit the new stdout reader (issue #4079).
 		this.#abortController = new AbortController();
-		this.#protocolVersion = 1;
 
 		const cliPath = this.options.cliPath ?? "dist/cli.js";
 		const args = ["--mode", "rpc"];
@@ -309,8 +301,6 @@ export class RpcClient {
 		// Wait for the "ready" signal or process exit
 		const { promise: readyPromise, resolve: readyResolve, reject: readyReject } = Promise.withResolvers<void>();
 		let readySettled = false;
-		let protocolV2Supported = false;
-		let protocolV2Enabled = false;
 		const frameDecoder = new RpcFrameDecoder();
 
 		const reapAfterOutputFailure = async (error: Error) => {
@@ -332,18 +322,29 @@ export class RpcClient {
 			for (const request of pendingRequests) request.reject(error);
 		};
 
-		// Process lines in background, intercepting the ready signal.
+		// Process lines in background, intercepting startup signals.
 		const lines = readJsonl(child.stdout, this.#abortController.signal);
 		void (async () => {
 			for await (const line of lines) {
+				if (!readySettled && isRpcStartupErrorFrame(line)) {
+					readySettled = true;
+					readyReject(new SessionInUseError(line.error.sessionPath, line.error.ownerPid));
+					continue;
+				}
 				if (!readySettled && isRecord(line) && line.type === "ready") {
-					protocolV2Supported = supportsRpcProtocolV2(line);
+					if (
+						line.protocolVersion !== 2 ||
+						line.maxFrameBytes !== MAX_RPC_FRAME_BYTES ||
+						line.maxReassembledFrameBytes !== MAX_RPC_REASSEMBLED_BYTES
+					) {
+						readySettled = true;
+						readyReject(new Error("RPC ready frame does not satisfy protocol v2 limits"));
+						continue;
+					}
 					readySettled = true;
 					readyResolve();
 					continue;
 				}
-				if (isRecord(line) && line.type === "rpc_chunk" && !protocolV2Enabled)
-					throw new Error("RPC chunk received before protocol negotiation");
 				const decoded = frameDecoder.push(line);
 				if (decoded) this.#handleLine(decoded);
 			}
@@ -406,24 +407,10 @@ export class RpcClient {
 
 		try {
 			await readyPromise;
-			if (protocolV2Supported) {
-				protocolV2Enabled = true;
-				const response = await this.#send({ type: "negotiate_protocol", protocolVersion: 2 });
-				if (
-					!response.success ||
-					response.command !== "negotiate_protocol" ||
-					!isRecord(response.data) ||
-					response.data.protocolVersion !== 2
-				)
-					throw new Error("RPC protocol v2 negotiation failed");
-				this.#protocolVersion = 2;
-			}
 			if (this.#customTools.length > 0) {
 				await this.setCustomTools(this.#customTools);
 			}
 		} catch (cause) {
-			// Startup failed after spawning the child. Reap it before returning
-			// so a retry cannot inherit a live worker or its session lock.
 			const error = cause instanceof Error ? cause : new Error(String(cause));
 			await reapAfterOutputFailure(error);
 			throw cause;
@@ -552,35 +539,35 @@ export class RpcClient {
 	 * Use waitForIdle() to wait for completion.
 	 */
 	async prompt(message: string, images?: ImageContent[]): Promise<void> {
-		await this.#send({ type: "prompt", message, images });
+		await this.#send({ type: "prompt", intentId: createRpcIntentId(), message, images });
 	}
 
 	/**
 	 * Queue a steering message to interrupt the agent mid-run.
 	 */
 	async steer(message: string, images?: ImageContent[]): Promise<void> {
-		await this.#send({ type: "steer", message, images });
+		await this.#send({ type: "steer", intentId: createRpcIntentId(), message, images });
 	}
 
 	/**
 	 * Queue a follow-up message to be processed after the agent finishes.
 	 */
 	async followUp(message: string, images?: ImageContent[]): Promise<void> {
-		await this.#send({ type: "follow_up", message, images });
+		await this.#send({ type: "follow_up", intentId: createRpcIntentId(), message, images });
 	}
 
 	/**
 	 * Abort current operation.
 	 */
 	async abort(): Promise<void> {
-		await this.#send({ type: "abort" });
+		await this.#send({ type: "abort", intentId: createRpcIntentId() });
 	}
 
 	/**
 	 * Abort current operation and immediately start a new turn with the given message.
 	 */
 	async abortAndPrompt(message: string, images?: ImageContent[]): Promise<void> {
-		await this.#send({ type: "abort_and_prompt", message, images });
+		await this.#send({ type: "abort_and_prompt", intentId: createRpcIntentId(), message, images });
 	}
 
 	/**
@@ -589,7 +576,7 @@ export class RpcClient {
 	 * @returns Object with `cancelled: true` if an extension cancelled the new session
 	 */
 	async newSession(parentSession?: string): Promise<{ cancelled: boolean }> {
-		const response = await this.#send({ type: "new_session", parentSession });
+		const response = await this.#send({ type: "new_session", intentId: createRpcIntentId(), parentSession });
 		return this.#getData(response);
 	}
 
@@ -614,7 +601,7 @@ export class RpcClient {
 	 * Enable or disable fast mode for the active model family.
 	 */
 	async setFastMode(enabled: boolean): Promise<{ enabled: boolean; active: boolean }> {
-		const response = await this.#send({ type: "set_fast_mode", enabled });
+		const response = await this.#send({ type: "set_fast_mode", intentId: createRpcIntentId(), enabled });
 		return this.#getData(response);
 	}
 
@@ -623,7 +610,7 @@ export class RpcClient {
 	 * "progress" emits lifecycle/progress frames; "events" additionally emits raw subagent session events.
 	 */
 	async setSubagentSubscription(level: RpcSubagentSubscriptionLevel): Promise<RpcSubagentSubscriptionLevel> {
-		const response = await this.#send({ type: "set_subagent_subscription", level });
+		const response = await this.#send({ type: "set_subagent_subscription", intentId: createRpcIntentId(), level });
 		return this.#getData<{ level: RpcSubagentSubscriptionLevel }>(response).level;
 	}
 
@@ -656,7 +643,7 @@ export class RpcClient {
 	 * Set model by provider and ID.
 	 */
 	async setModel(provider: string, modelId: string): Promise<{ provider: string; id: string }> {
-		const response = await this.#send({ type: "set_model", provider, modelId });
+		const response = await this.#send({ type: "set_model", intentId: createRpcIntentId(), provider, modelId });
 		return this.#getData(response);
 	}
 
@@ -668,7 +655,7 @@ export class RpcClient {
 		thinkingLevel: ThinkingLevel | undefined;
 		isScoped: boolean;
 	} | null> {
-		const response = await this.#send({ type: "cycle_model" });
+		const response = await this.#send({ type: "cycle_model", intentId: createRpcIntentId() });
 		return this.#getData(response);
 	}
 
@@ -688,18 +675,38 @@ export class RpcClient {
 		return this.#getData<{ commands: RpcAvailableSlashCommand[] }>(response).commands;
 	}
 
+	async invokeCommand(
+		commandCatalogId: string,
+		commandId: string,
+		args = "",
+	): Promise<{ consumedLocally: boolean; agentInvoked: boolean }> {
+		const response = await this.#send({
+			type: "invoke_command",
+			intentId: createRpcIntentId(),
+			commandCatalogId,
+			commandId,
+			arguments: args,
+		});
+		return this.#getData(response);
+	}
+
+	async getIntentStatus(originSessionId: string, intentId: RpcIntentId): Promise<RpcIntentStatusResult> {
+		const response = await this.#send({ type: "get_intent_status", originSessionId, intentId });
+		return this.#getData(response);
+	}
+
 	/**
 	 * Set thinking level.
 	 */
 	async setThinkingLevel(level: ThinkingLevel): Promise<void> {
-		await this.#send({ type: "set_thinking_level", level });
+		await this.#send({ type: "set_thinking_level", intentId: createRpcIntentId(), level });
 	}
 
 	/**
 	 * Cycle thinking level.
 	 */
 	async cycleThinkingLevel(): Promise<{ level: ThinkingLevel } | null> {
-		const response = await this.#send({ type: "cycle_thinking_level" });
+		const response = await this.#send({ type: "cycle_thinking_level", intentId: createRpcIntentId() });
 		return this.#getData(response);
 	}
 
@@ -707,21 +714,21 @@ export class RpcClient {
 	 * Set steering mode.
 	 */
 	async setSteeringMode(mode: "all" | "one-at-a-time"): Promise<void> {
-		await this.#send({ type: "set_steering_mode", mode });
+		await this.#send({ type: "set_steering_mode", intentId: createRpcIntentId(), mode });
 	}
 
 	/**
 	 * Set follow-up mode.
 	 */
 	async setFollowUpMode(mode: "all" | "one-at-a-time"): Promise<void> {
-		await this.#send({ type: "set_follow_up_mode", mode });
+		await this.#send({ type: "set_follow_up_mode", intentId: createRpcIntentId(), mode });
 	}
 
 	/**
 	 * Compact session context.
 	 */
 	async compact(customInstructions?: string): Promise<CompactionResult> {
-		const response = await this.#send({ type: "compact", customInstructions });
+		const response = await this.#send({ type: "compact", intentId: createRpcIntentId(), customInstructions });
 		return this.#getData(response);
 	}
 
@@ -729,28 +736,28 @@ export class RpcClient {
 	 * Set auto-compaction enabled/disabled.
 	 */
 	async setAutoCompaction(enabled: boolean): Promise<void> {
-		await this.#send({ type: "set_auto_compaction", enabled });
+		await this.#send({ type: "set_auto_compaction", intentId: createRpcIntentId(), enabled });
 	}
 
 	/**
 	 * Set auto-retry enabled/disabled.
 	 */
 	async setAutoRetry(enabled: boolean): Promise<void> {
-		await this.#send({ type: "set_auto_retry", enabled });
+		await this.#send({ type: "set_auto_retry", intentId: createRpcIntentId(), enabled });
 	}
 
 	/**
 	 * Abort in-progress retry.
 	 */
 	async abortRetry(): Promise<void> {
-		await this.#send({ type: "abort_retry" });
+		await this.#send({ type: "abort_retry", intentId: createRpcIntentId() });
 	}
 
 	/**
 	 * Execute a bash command.
 	 */
 	async bash(command: string): Promise<BashResult> {
-		const response = await this.#send({ type: "bash", command });
+		const response = await this.#send({ type: "bash", intentId: createRpcIntentId(), command });
 		return this.#getData(response);
 	}
 
@@ -758,7 +765,7 @@ export class RpcClient {
 	 * Abort running bash command.
 	 */
 	async abortBash(): Promise<void> {
-		await this.#send({ type: "abort_bash" });
+		await this.#send({ type: "abort_bash", intentId: createRpcIntentId() });
 	}
 
 	/**
@@ -773,7 +780,7 @@ export class RpcClient {
 	 * Hand off session context to a new session.
 	 */
 	async handoff(customInstructions?: string): Promise<RpcHandoffResult | null> {
-		const response = await this.#send({ type: "handoff", customInstructions });
+		const response = await this.#send({ type: "handoff", intentId: createRpcIntentId(), customInstructions });
 		return this.#getData(response);
 	}
 
@@ -781,7 +788,7 @@ export class RpcClient {
 	 * Export session to HTML.
 	 */
 	async exportHtml(outputPath?: string): Promise<{ path: string }> {
-		const response = await this.#send({ type: "export_html", outputPath });
+		const response = await this.#send({ type: "export_html", intentId: createRpcIntentId(), outputPath });
 		return this.#getData(response);
 	}
 
@@ -790,7 +797,7 @@ export class RpcClient {
 	 * @returns Object with `cancelled: true` if an extension cancelled the switch
 	 */
 	async switchSession(sessionPath: string): Promise<{ cancelled: boolean }> {
-		const response = await this.#send({ type: "switch_session", sessionPath });
+		const response = await this.#send({ type: "switch_session", intentId: createRpcIntentId(), sessionPath });
 		return this.#getData(response);
 	}
 
@@ -799,7 +806,7 @@ export class RpcClient {
 	 * @returns Object with `text` (the message text) and `cancelled` (if extension cancelled)
 	 */
 	async branch(entryId: string): Promise<{ text: string; cancelled: boolean }> {
-		const response = await this.#send({ type: "branch", entryId });
+		const response = await this.#send({ type: "branch", intentId: createRpcIntentId(), entryId });
 		return this.#getData(response);
 	}
 
@@ -827,37 +834,29 @@ export class RpcClient {
 		return this.#getData<RpcMessagesPage>(response);
 	}
 
-	/** Get all messages, draining stable pages when protocol v2 is available. */
+	/** Get all messages by draining exact v2 pages. */
 	async getMessages(): Promise<AgentMessage[]> {
-		if (this.#protocolVersion === 2) {
-			try {
-				const messages: AgentMessage[] = [];
-				const seenCursors = new Set<string>();
-				let totalMessages: number | undefined;
-				let cursor: string | undefined;
-				do {
-					const page = await this.getMessagesPage({ cursor, limit: 256 });
-					if (
-						!Number.isSafeInteger(page.totalMessages) ||
-						page.totalMessages < 0 ||
-						(totalMessages !== undefined && page.totalMessages !== totalMessages)
-					)
-						throw new Error("RPC message pagination returned an inconsistent total");
-					totalMessages = page.totalMessages;
-					messages.push(...page.messages);
-					cursor = page.nextCursor;
-					if (cursor && seenCursors.has(cursor)) throw new Error("RPC message pagination repeated a cursor");
-					if (cursor) seenCursors.add(cursor);
-				} while (cursor);
-				if (messages.length !== totalMessages)
-					throw new Error("RPC message pagination ended before the advertised total");
-				return messages;
-			} catch (error) {
-				if (!isPageFallbackError(error)) throw error;
-			}
-		}
-		const response = await this.#send({ type: "get_messages" });
-		return this.#getData<{ messages: AgentMessage[] }>(response).messages;
+		const messages: AgentMessage[] = [];
+		const seenCursors = new Set<string>();
+		let totalMessages: number | undefined;
+		let cursor: string | undefined;
+		do {
+			const page = await this.getMessagesPage({ cursor, limit: 256 });
+			if (
+				!Number.isSafeInteger(page.totalMessages) ||
+				page.totalMessages < 0 ||
+				(totalMessages !== undefined && page.totalMessages !== totalMessages)
+			)
+				throw new Error("RPC message pagination returned an inconsistent total");
+			totalMessages = page.totalMessages;
+			messages.push(...page.messages);
+			cursor = page.nextCursor;
+			if (cursor && seenCursors.has(cursor)) throw new Error("RPC message pagination repeated a cursor");
+			if (cursor) seenCursors.add(cursor);
+		} while (cursor);
+		if (messages.length !== totalMessages)
+			throw new Error("RPC message pagination ended before the advertised total");
+		return messages;
 	}
 
 	/**
@@ -919,7 +918,7 @@ export class RpcClient {
 				: undefined;
 		if (listener) this.#extensionUiListeners.add(listener);
 		try {
-			const response = await this.#send({ type: "login", providerId }, 600_000);
+			const response = await this.#send({ type: "login", intentId: createRpcIntentId(), providerId }, 600_000);
 			return this.#getData<{ providerId: string }>(response);
 		} finally {
 			if (listener) this.#extensionUiListeners.delete(listener);
@@ -943,7 +942,7 @@ export class RpcClient {
 			hidden: tool.hidden,
 			loadMode: tool.loadMode,
 		}));
-		const response = await this.#send({ type: "set_host_tools", tools: definitions });
+		const response = await this.#send({ type: "set_host_tools", intentId: createRpcIntentId(), tools: definitions });
 		return this.#getData<{ toolNames: string[] }>(response).toolNames;
 	}
 
@@ -1010,19 +1009,27 @@ export class RpcClient {
 		await this.prompt(message, images);
 		return eventsPromise;
 	}
-
 	// =========================================================================
 	// Internal
 	// =========================================================================
-
 	#handleLine(data: unknown): void {
-		// Check if it's a response to a pending request
-		if (isRpcResponse(data)) {
+		if (isRpcResponse(data) || isRpcPromptResultFrame(data)) {
 			const id = data.id;
 			if (id && this.#pendingRequests.has(id)) {
 				const pending = this.#pendingRequests.get(id)!;
+				const responseIntent = "intentId" in data ? data.intentId : undefined;
+				if (data.type === "response" && data.command !== pending.command) {
+					pending.reject(
+						new Error(`RPC response command mismatch: expected ${pending.command}, got ${data.command}`),
+					);
+				} else if (pending.intentId !== undefined && responseIntent !== pending.intentId) {
+					pending.reject(new Error(`RPC response intent mismatch for ${pending.command}`));
+				} else if (pending.intentId !== undefined && responseIntent === undefined) {
+					pending.reject(new Error(`RPC response missing intent for ${pending.command}`));
+				} else {
+					pending.resolve(data);
+				}
 				this.#pendingRequests.delete(id);
-				pending.resolve(data);
 				return;
 			}
 		}
@@ -1071,27 +1078,38 @@ export class RpcClient {
 			}
 			return;
 		}
-
-		if (!isAgentSessionEvent(data)) return;
-
-		for (const listener of this.#sessionEventListeners) {
-			listener(data);
+		if (isAgentSessionEvent(data)) {
+			for (const listener of this.#sessionEventListeners) listener(data);
 		}
-
 		if (!isAgentEvent(data)) return;
-
-		for (const listener of this.#eventListeners) {
-			listener(data);
-		}
+		for (const listener of this.#eventListeners) listener(data);
 	}
 
 	#send(command: RpcCommandBody, timeoutMs = 30_000): Promise<RpcResponse> {
-		if (!this.#process?.stdin) {
-			throw new Error("Client not started");
-		}
-
+		if (!this.#process?.stdin) throw new Error("Client not started");
+		const readCommands = new Set([
+			"get_state",
+			"get_available_commands",
+			"get_intent_status",
+			"get_subagents",
+			"get_subagent_messages",
+			"get_available_models",
+			"get_session_stats",
+			"get_branch_messages",
+			"get_last_assistant_text",
+			"get_messages",
+			"get_messages_page",
+			"get_login_providers",
+		]);
+		const intentId = readCommands.has(command.type)
+			? undefined
+			: "intentId" in command
+				? command.intentId
+				: (() => {
+						throw new Error(`Missing intentId for mutating command ${command.type}`);
+					})();
 		const id = `req_${++this.#requestId}`;
-		const fullCommand = { ...command, id } as RpcCommand;
+		const fullCommand = { ...command, ...(intentId ? { intentId } : {}), id } as RpcCommand;
 		const { promise, resolve, reject } = Promise.withResolvers<RpcResponse>();
 		let settled = false;
 		const timeoutId = this.#startTimeout(timeoutMs, () => {
@@ -1102,13 +1120,14 @@ export class RpcClient {
 				new Error(`Timeout waiting for response to ${command.type}. Stderr: ${this.#process?.peekStderr() ?? ""}`),
 			);
 		});
-
 		this.#pendingRequests.set(id, {
+			command: command.type,
+			intentId,
 			resolve: response => {
 				if (settled) return;
 				settled = true;
 				clearTimeout(timeoutId);
-				resolve(response);
+				resolve(response as RpcResponse);
 			},
 			reject: error => {
 				if (settled) return;
@@ -1117,7 +1136,6 @@ export class RpcClient {
 				reject(error);
 			},
 		});
-
 		this.#writeFrame(fullCommand, err => {
 			this.#pendingRequests.delete(id);
 			if (settled) return;

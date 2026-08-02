@@ -12,6 +12,11 @@ import type { MemoryRuntimeContext } from "../../memory-backend";
 import { type Theme, theme } from "../../modes/theme/theme";
 import type { AsyncJobSnapshot } from "../../session/agent-session";
 import type { SessionManager } from "../../session/session-manager";
+import {
+	SessionPeerAttachError,
+	type SessionPeerAttachment,
+	type SessionPeerTransport,
+} from "../../session/session-peer-protocol";
 import type { BranchHandler, NavigateTreeHandler, NewSessionHandler } from "../session-handler-types";
 import { ManagedTimers } from "./managed-timers";
 import { createExtensionModelQuery } from "./model-api";
@@ -287,12 +292,15 @@ export type ShutdownHandler = () => void;
 export async function emitSessionShutdownEvent(extensionRunner: ExtensionRunner | undefined): Promise<boolean> {
 	if (!extensionRunner) return false;
 	try {
-		if (!extensionRunner.hasHandlers("session_shutdown")) return false;
-		await extensionRunner.emit({
-			type: "session_shutdown",
-		});
-		return true;
+		const hadHandlers = extensionRunner.hasHandlers("session_shutdown");
+		if (hadHandlers) {
+			await extensionRunner.emit({
+				type: "session_shutdown",
+			});
+		}
+		return hadHandlers;
 	} finally {
+		extensionRunner.disposeSessionPeerAttachments();
 		extensionRunner.clearManagedTimers();
 	}
 }
@@ -337,6 +345,9 @@ export class ExtensionRunner {
 	#getContextUsageFn: () => ContextUsage | undefined = () => undefined;
 	#compactFn: (instructionsOrOptions?: string | CompactOptions) => Promise<void> = async () => {};
 	#getSystemPromptFn: () => string[] = () => [];
+	#attachSessionPeer: (transport: SessionPeerTransport) => SessionPeerAttachment = () => {
+		throw new SessionPeerAttachError("capability_unavailable", "Session peer attachment is unavailable");
+	};
 	#getAsyncJobSnapshotFn: () => AsyncJobSnapshot | null = () => null;
 	#newSessionHandler: NewSessionHandler = async () => ({ cancelled: false });
 	#branchHandler: BranchHandler = async () => ({ cancelled: false });
@@ -392,6 +403,8 @@ export class ExtensionRunner {
 	 * accumulate for the session's lifetime.
 	 */
 	#emittedToolCalls = new Set<string>();
+	#activeSessionPeerAttachments = new Set<SessionPeerAttachment>();
+	#sessionPeerAttachmentsDisposed = false;
 
 	/** Records that the loop already emitted `tool_call` for this dispatch. */
 	markToolCallEmitted(toolCallId: string, toolName: string): void {
@@ -417,10 +430,12 @@ export class ExtensionRunner {
 		private readonly settings?: Settings,
 		private readonly localProtocolOptions?: LocalProtocolOptions,
 		getAsyncJobSnapshot?: () => AsyncJobSnapshot | null,
+		attachSessionPeer?: (transport: SessionPeerTransport) => SessionPeerAttachment,
 	) {
 		this.#uiContext = noOpUIContext;
 		this.#getMemoryFn = getMemory;
 		this.#getAsyncJobSnapshotFn = getAsyncJobSnapshot ?? (() => null);
+		if (attachSessionPeer) this.#attachSessionPeer = attachSessionPeer;
 	}
 
 	initialize(
@@ -441,13 +456,14 @@ export class ExtensionRunner {
 		this.runtime.getThinkingLevel = actions.getThinkingLevel;
 		this.runtime.setThinkingLevel = actions.setThinkingLevel;
 		this.runtime.getServiceTiers = actions.getServiceTiers ?? throwUnsupportedServiceTierAction;
+		this.runtime.setSessionName = actions.setSessionName;
 		this.runtime.setServiceTier = actions.setServiceTier ?? throwUnsupportedServiceTierAction;
 		this.runtime.getSessionName = actions.getSessionName;
-		this.runtime.setSessionName = actions.setSessionName;
-
 		// Context actions (required)
 		this.#getModel = contextActions.getModel;
-		this.#isIdleFn = contextActions.isIdle;
+		if (contextActions.attachSessionPeer) {
+			this.#attachSessionPeer = contextActions.attachSessionPeer;
+		}
 		this.#abortFn = contextActions.abort;
 		this.#hasPendingMessagesFn = contextActions.hasPendingMessages;
 		this.#shutdownHandler = contextActions.shutdown;
@@ -746,6 +762,20 @@ export class ExtensionRunner {
 			models: createExtensionModelQuery(this.modelRegistry, this.settings, getModel),
 			isIdle: () => this.#isIdleFn(),
 			abort: () => this.#abortFn(),
+			attachSessionPeer: transport => {
+				if (this.#sessionPeerAttachmentsDisposed) {
+					throw new SessionPeerAttachError("capability_unavailable", "Session peer attachment is unavailable");
+				}
+				const attachment = this.#attachSessionPeer(transport);
+				this.#activeSessionPeerAttachments.add(attachment);
+				return {
+					id: attachment.id,
+					dispose: () => {
+						this.#activeSessionPeerAttachments.delete(attachment);
+						attachment.dispose();
+					},
+				};
+			},
 			hasPendingMessages: () => this.#hasPendingMessagesFn(),
 			shutdown: () => this.#shutdownHandler(),
 			getSystemPrompt: () => this.#getSystemPromptFn(),
@@ -772,6 +802,21 @@ export class ExtensionRunner {
 	 */
 	clearManagedTimers(): void {
 		this.#managedTimers.clearAll();
+	}
+	disposeSessionPeerAttachments(): void {
+		if (this.#sessionPeerAttachmentsDisposed) return;
+		this.#sessionPeerAttachmentsDisposed = true;
+		try {
+			for (const attachment of this.#activeSessionPeerAttachments) {
+				try {
+					attachment.dispose();
+				} catch (error) {
+					logger.warn("Session peer attachment disposal failed", { error: String(error) });
+				}
+			}
+		} finally {
+			this.#activeSessionPeerAttachments.clear();
+		}
 	}
 
 	createCommandContext(): ExtensionCommandContext {

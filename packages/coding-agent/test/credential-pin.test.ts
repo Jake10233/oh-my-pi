@@ -76,11 +76,13 @@ describe("credential pins", () => {
 		await manager.flush();
 		const file = manager.getSessionFile();
 		if (!file) throw new Error("expected a persisted session file");
+		await manager.close();
 
 		const reopened = await SessionManager.open(file);
 		const pins = reopened.getCredentialPins();
 		expect(pins.get("anthropic")?.hash).toBe("hash-new");
 		expect(pins.get("openai-codex")?.hash).toBe("hash-codex");
+		await reopened.close();
 	});
 
 	test("later assistant turns advance the pin's effective last-use; other providers and new pins do not", () => {

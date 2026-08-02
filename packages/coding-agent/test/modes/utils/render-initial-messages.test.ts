@@ -21,6 +21,8 @@ import { initTheme } from "@oh-my-pi/pi-coding-agent/modes/theme/theme";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
+import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
+import { loadSessionReadOnly } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { type Component, Container, Image, ImageProtocol, setTerminalImageProtocol, TERMINAL } from "@oh-my-pi/pi-tui";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -335,9 +337,11 @@ describe("UiHelpers.renderInitialMessages — image replay", () => {
 		});
 		await session.flush();
 		const sessionFile = session.getSessionFile();
-		if (!sessionFile) throw new Error("Expected persisted session file");
-		const reloaded = await SessionManager.open(sessionFile);
-		const transcript = reloaded.buildSessionContext({ transcript: true });
+		if (!sessionFile) throw new Error("Expected a persisted session file");
+		const snapshot = await loadSessionReadOnly(sessionFile);
+		const transcript = buildSessionContext([...snapshot.entries], snapshot.activeLeafId, undefined, {
+			transcript: true,
+		});
 		const { ctx, chatContainer } = makeRenderCtx(transcript);
 
 		new UiHelpers(ctx).renderInitialMessages({ clearTerminalHistory: true });
@@ -345,6 +349,7 @@ describe("UiHelpers.renderInitialMessages — image replay", () => {
 		expect(countImageComponents(chatContainer)).toBe(2);
 		expect(Bun.stripANSI(chatContainer.render(100).join("\n"))).toContain("Read reopened.png");
 		expect(ctx.ui.requestRender).toHaveBeenCalledWith(true, { clearScrollback: true });
+		await session.close();
 	});
 });
 

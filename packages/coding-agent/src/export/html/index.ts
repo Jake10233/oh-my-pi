@@ -4,8 +4,8 @@ import type { AgentState } from "@oh-my-pi/pi-agent-core";
 import { APP_NAME, isEnoent } from "@oh-my-pi/pi-utils";
 import { getResolvedThemeColors, getThemeExportColors } from "../../modes/theme/theme";
 import type { SessionEntry, SessionHeader } from "../../session/session-entries";
-import { loadEntriesFromFile } from "../../session/session-loader";
-import { SessionManager } from "../../session/session-manager";
+import { loadSessionReadOnly, type ReadonlySessionSnapshot } from "../../session/session-loader";
+import type { SessionManager } from "../../session/session-manager";
 import type { ExportThemeNames } from "./args";
 import templateCssPath from "./template.css" with { type: "file" };
 import templateHtmlPath from "./template.html" with { type: "file" };
@@ -223,11 +223,15 @@ async function collectSubSessionsFromDir(
 		if (!name.endsWith(".jsonl") || name.includes(".bak")) continue;
 		const agentId = name.slice(0, -6);
 		const key = parentKey ? `${parentKey}/${agentId}` : agentId;
-		const fileEntries = await loadEntriesFromFile(path.join(dir, name));
-		// Empty/corrupt files (no valid session header) load as [] — skip silently.
-		if (fileEntries.length > 0) {
-			const header = (fileEntries.find(e => e.type === "session") as SessionHeader | undefined) ?? null;
-			const entries = fileEntries.filter((e): e is SessionEntry => e.type !== "session");
+		let snapshot: ReadonlySessionSnapshot | undefined;
+		try {
+			snapshot = await loadSessionReadOnly(path.join(dir, name));
+		} catch {
+			snapshot = undefined;
+		}
+		if (snapshot) {
+			const header = snapshot.header as SessionHeader;
+			const entries = snapshot.entries as SessionEntry[];
 			out[key] = {
 				agentId,
 				parent: parentKey,
@@ -286,18 +290,18 @@ export async function exportSessionToHtml(
 export async function exportFromFile(inputPath: string, options?: ExportOptions | string): Promise<string> {
 	const opts: ExportOptions = typeof options === "string" ? { outputPath: options } : options || {};
 
-	let sm: SessionManager;
+	let snapshot: ReadonlySessionSnapshot;
 	try {
-		sm = await SessionManager.open(inputPath, undefined, undefined, { suppressBreadcrumb: true });
+		snapshot = await loadSessionReadOnly(inputPath);
 	} catch (err) {
 		if (isEnoent(err)) throw new Error(`File not found: ${inputPath}`);
 		throw err;
 	}
 
 	const sessionData: SessionData = {
-		header: sm.getHeader(),
-		entries: sm.getEntries(),
-		leafId: sm.getLeafId(),
+		header: snapshot.header,
+		entries: [...snapshot.entries],
+		leafId: snapshot.activeLeafId,
 	};
 	if (opts.includeSubSessions !== false) {
 		const subSessions = await collectSubSessions(inputPath);

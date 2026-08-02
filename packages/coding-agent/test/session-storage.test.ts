@@ -206,6 +206,73 @@ describe("FileSessionStorage.updateSessionTitle", () => {
 	});
 });
 
+describe("FileSessionStorage fail-closed filesystem boundaries", () => {
+	let tempDir: string;
+	let storage: FileSessionStorage;
+
+	beforeEach(async () => {
+		tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), "omp-session-secure-"));
+		storage = new FileSessionStorage();
+	});
+
+	afterEach(async () => {
+		await fsp.rm(tempDir, { recursive: true, force: true });
+	});
+
+	it("rejects symlink targets for reads, append, title, rewrite, unlink, and rename", async () => {
+		const referent = path.join(tempDir, "referent.jsonl");
+		const target = path.join(tempDir, "target.jsonl");
+		storage.writeTextSync(referent, "original\n");
+		fs.symlinkSync(referent, target);
+
+		await expect(storage.readText(target)).rejects.toThrow();
+		expect(() => storage.openWriter(target)).toThrow();
+		await expect(
+			storage.updateSessionTitle(target, { title: "x", source: "user", updatedAt: "t" }),
+		).rejects.toThrow();
+		expect(() => storage.writeTextSync(target, "changed\n")).toThrow();
+		await expect(storage.unlink(target)).rejects.toThrow();
+		await expect(storage.rename(target, path.join(tempDir, "moved.jsonl"))).rejects.toThrow();
+		expect(fs.readFileSync(referent, "utf8")).toBe("original\n");
+	});
+
+	it("rejects hard-linked and non-regular targets without modifying the referent", async () => {
+		const referent = path.join(tempDir, "referent.jsonl");
+		const hardlink = path.join(tempDir, "hardlink.jsonl");
+		storage.writeTextSync(referent, "original\n");
+		fs.linkSync(referent, hardlink);
+
+		expect(() => storage.openWriter(hardlink)).toThrow();
+		expect(() => storage.writeTextSync(hardlink, "changed\n")).toThrow();
+		await expect(storage.readText(hardlink)).rejects.toThrow();
+		expect(fs.readFileSync(referent, "utf8")).toBe("original\n");
+
+		const directory = path.join(tempDir, "directory.jsonl");
+		fs.mkdirSync(directory);
+		expect(() => storage.statSync(directory)).toThrow();
+		expect(() => storage.openWriter(directory)).toThrow();
+	});
+
+	it("creates first materialization exclusively and rejects a held beforeEffect", async () => {
+		const first = path.join(tempDir, "first.jsonl");
+		const writer = storage.openWriter(first);
+		await writer.append("line\n");
+		await writer.close();
+		expect(fs.readFileSync(first, "utf8")).toBe("line\n");
+
+		const guarded = path.join(tempDir, "guarded.jsonl");
+		storage.writeTextSync(guarded, "stable\n");
+		const blocked = storage.openWriter(guarded, {
+			beforeEffect: () => {
+				throw new Error("stale writer");
+			},
+		});
+		await expect(blocked.append("mutated\n")).rejects.toThrow("stale writer");
+		expect(fs.readFileSync(guarded, "utf8")).toBe("stable\n");
+		await blocked.close();
+	});
+});
+
 describe("IndexedSessionStorage.updateSessionTitle", () => {
 	it("does not roll a newer optimistic title back when an older backend write fails", async () => {
 		const sessionPath = "/sessions/session.jsonl";

@@ -17,6 +17,8 @@ export const NON_INTERACTIVE_ENV: Readonly<Record<string, string>> = {
 	TERM: "dumb",
 	NO_COLOR: "1",
 	PYTHONUNBUFFERED: "1",
+	// Prevent macOS zsh from printing terminal session save/cleanup chatter.
+	SHELL_SESSIONS_DISABLE: "1",
 	// Disable editor and terminal credential prompts.
 	GIT_EDITOR: "true",
 	VISUAL: "true",

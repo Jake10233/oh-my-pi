@@ -685,6 +685,9 @@ export class SecurityCoordinator {
 			this.#update(record, cancelled ? "cancelled" : "failed", message);
 			await store.putBundle(terminal);
 		} finally {
+			// createAgentSession owns the supplied manager until it returns; on
+			// construction failure it closes it, and after success AgentSession.dispose
+			// closes it. Do not duplicate that handoff cleanup here.
 			await session?.dispose().catch(() => undefined);
 			await executionTarget?.cleanup().catch(() => undefined);
 			ACTIVE_SECURITY_OPERATIONS.delete(record.snapshot.operationId);

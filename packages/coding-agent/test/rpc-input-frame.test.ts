@@ -2,10 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { RpcHostToolBridge } from "@oh-my-pi/pi-coding-agent/modes/rpc/host-tools";
 import {
 	dispatchRpcInputFrame,
-	type PendingExtensionRequest,
 	RpcInputDispatcher,
 	type RpcInputFrameDeps,
-	RpcPendingExtensionRequests,
 	RpcShutdownCoordinator,
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import type {
@@ -15,27 +13,33 @@ import type {
 	RpcHostToolCancelRequest,
 	RpcResponse,
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
+import { SessionPeerUiBroker } from "@oh-my-pi/pi-coding-agent/session/session-peer-ui";
 
 type OutputFrame = RpcResponse | object;
 
-const makeDeps = (
-	handleCommand: RpcInputFrameDeps["handleCommand"],
-	options?: { pendingExtensionRequests?: Map<string, PendingExtensionRequest> },
-) => {
+const makeDeps = (handleCommand: RpcInputFrameDeps["handleCommand"]) => {
 	const outputs: OutputFrame[] = [];
+	const uiBroker = new SessionPeerUiBroker({ originSessionId: "rpc-test", generation: 0 });
+	uiBroker.registerResponder({
+		peerId: "rpc-ui",
+		send: request => {
+			outputs.push({ type: "extension_ui_request", id: request.id, method: request.method, ...request.payload });
+		},
+	});
 	const deps: RpcInputFrameDeps = {
 		handleCommand,
 		output: obj => {
 			outputs.push(obj as OutputFrame);
 		},
-		errorResponse: (id, command, message) => ({
-			id,
-			type: "response",
-			command,
-			success: false,
-			error: message,
-		}),
-		pendingExtensionRequests: options?.pendingExtensionRequests ?? new Map<string, PendingExtensionRequest>(),
+		errorResponse: (id, command, message) =>
+			({
+				id,
+				type: "response",
+				command: command as RpcCommand["type"],
+				success: false,
+				error: message,
+			}) as RpcResponse,
+		uiBroker,
 		onHostToolResult: () => {},
 		onHostToolUpdate: () => {},
 		onHostUriResult: () => {},
@@ -45,25 +49,34 @@ const makeDeps = (
 
 const flushMicrotasks = () => new Promise<void>(resolve => setImmediate(resolve));
 
-const requestExtensionInput = (deps: RpcInputFrameDeps, id: string, message: string) => {
+const requestExtensionInput = (
+	deps: RpcInputFrameDeps,
+	_id: string,
+	message: string,
+): Promise<RpcExtensionUIResponse> => {
 	const response = Promise.withResolvers<RpcExtensionUIResponse>();
-	deps.pendingExtensionRequests.set(id, {
-		resolve: response.resolve,
-		reject: error => response.reject(error),
+	const request = deps.uiBroker.request({ method: "input", payload: { title: message } });
+	const emitted = request.then(outcome => {
+		if (outcome.reason === "answered" && typeof outcome.value === "string")
+			return {
+				type: "extension_ui_response",
+				id: outcome.responseId ?? outcome.requestId,
+				value: outcome.value,
+			} as RpcExtensionUIResponse;
+		return {
+			type: "extension_ui_response",
+			id: outcome.responseId ?? outcome.requestId,
+			cancelled: true,
+		} as RpcExtensionUIResponse;
 	});
-	deps.output({
-		type: "extension_ui_request",
-		id,
-		method: "input",
-		message,
-	});
+	void emitted.then(response.resolve, response.reject);
 	return response.promise;
 };
-
 const cancelledBashResponse = (id: string): RpcResponse => ({
 	id,
 	type: "response",
 	command: "bash",
+	intentId: "intent-bash",
 	success: true,
 	data: {
 		output: "",
@@ -92,7 +105,13 @@ describe("dispatchRpcInputFrame", () => {
 				// Emulate `session.abortBash()` cancelling the in-flight bash so
 				// the queued executeBash promise resolves with cancelled=true.
 				resolveBash(cancelledBashResponse("b1"));
-				return { id: command.id, type: "response", command: "abort_bash", success: true };
+				return {
+					id: command.id,
+					type: "response",
+					command: "abort_bash",
+					intentId: command.intentId,
+					success: true,
+				};
 			}
 			throw new Error(`unexpected command type: ${command.type}`);
 		};
@@ -101,20 +120,24 @@ describe("dispatchRpcInputFrame", () => {
 
 		// Kick off bash. If the fix works, dispatchRpcInputFrame returns
 		// undefined immediately without waiting for handleCommand.
-		const bashAwait = dispatchRpcInputFrame({ id: "b1", type: "bash", command: "sleep 9999" }, deps);
+		const bashAwait = dispatchRpcInputFrame(
+			{ id: "b1", type: "bash", intentId: "intent-bash", command: "sleep 9999" },
+			deps,
+		);
 		expect(bashAwait).toBeUndefined();
 		await flushMicrotasks();
 		expect(outputs).toHaveLength(0);
 
 		// Now dispatch abort_bash. It must run serially (not backgrounded)
 		// and resolve after handleCommand completes.
-		const abortAwait = dispatchRpcInputFrame({ id: "a1", type: "abort_bash" }, deps);
+		const abortAwait = dispatchRpcInputFrame({ id: "a1", type: "abort_bash", intentId: "intent-abort-bash" }, deps);
 		expect(abortAwait).toBeInstanceOf(Promise);
 		await abortAwait;
 
 		expect(abortBashCalled).toBe(true);
 		expect(outputs[0]).toEqual({
 			id: "a1",
+			intentId: "intent-abort-bash",
 			type: "response",
 			command: "abort_bash",
 			success: true,
@@ -140,17 +163,29 @@ describe("dispatchRpcInputFrame", () => {
 			await Bun.sleep(5);
 			finished.push(command.type);
 			if (command.type === "abort_retry") {
-				return { id: command.id, type: "response", command: "abort_retry", success: true };
+				return {
+					id: command.id,
+					type: "response",
+					command: "abort_retry",
+					intentId: command.intentId,
+					success: true,
+				};
 			}
 			if (command.type === "set_auto_retry") {
-				return { id: command.id, type: "response", command: "set_auto_retry", success: true };
+				return {
+					id: command.id,
+					type: "response",
+					command: "set_auto_retry",
+					intentId: command.intentId,
+					success: true,
+				};
 			}
 			throw new Error(`unexpected: ${command.type}`);
 		};
 
 		const { deps, outputs } = makeDeps(handleCommand);
 
-		const first = dispatchRpcInputFrame({ id: "c1", type: "abort_retry" }, deps);
+		const first = dispatchRpcInputFrame({ id: "c1", type: "abort_retry", intentId: "intent-c1" }, deps);
 		expect(first).toBeInstanceOf(Promise);
 		// The input loop awaits each command's promise before pulling the next
 		// frame; simulate that contract by awaiting before the next dispatch.
@@ -159,7 +194,10 @@ describe("dispatchRpcInputFrame", () => {
 		expect(started).toEqual(["abort_retry"]);
 		expect(finished).toEqual(["abort_retry"]);
 
-		const second = dispatchRpcInputFrame({ id: "c2", type: "set_auto_retry", enabled: true }, deps);
+		const second = dispatchRpcInputFrame(
+			{ id: "c2", type: "set_auto_retry", intentId: "intent-c2", enabled: true },
+			deps,
+		);
 		await second;
 		expect(outputs).toHaveLength(2);
 		expect(started).toEqual(["abort_retry", "set_auto_retry"]);
@@ -173,7 +211,10 @@ describe("dispatchRpcInputFrame", () => {
 
 		const { deps, outputs } = makeDeps(handleCommand);
 
-		const awaited = dispatchRpcInputFrame({ id: "b2", type: "bash", command: "echo hi" }, deps);
+		const awaited = dispatchRpcInputFrame(
+			{ id: "b2", type: "bash", intentId: "intent-b2", command: "echo hi" },
+			deps,
+		);
 		expect(awaited).toBeUndefined();
 
 		// Give the background dispatch a chance to run its catch.
@@ -193,6 +234,7 @@ describe("dispatchRpcInputFrame", () => {
 	test("background bash task is exposed so EOF cleanup can await its response", async () => {
 		const bashResponse: RpcResponse = {
 			id: "b3",
+			intentId: "intent-b3",
 			type: "response",
 			command: "bash",
 			success: true,
@@ -217,7 +259,10 @@ describe("dispatchRpcInputFrame", () => {
 			trackedTask = task;
 		};
 
-		const awaited = dispatchRpcInputFrame({ id: "b3", type: "bash", command: "echo done" }, deps);
+		const awaited = dispatchRpcInputFrame(
+			{ id: "b3", type: "bash", intentId: "intent-b3", command: "echo done" },
+			deps,
+		);
 		expect(awaited).toBeUndefined();
 		expect(trackedTask).toBeInstanceOf(Promise);
 		expect(outputs).toHaveLength(0);
@@ -237,6 +282,7 @@ describe("RpcInputDispatcher", () => {
 			const response = await requestExtensionInput(depsRef, "ui-active", "Continue?");
 			return {
 				id: command.id,
+				intentId: command.intentId,
 				type: "response",
 				command: "prompt",
 				success: true,
@@ -246,30 +292,31 @@ describe("RpcInputDispatcher", () => {
 		depsRef = deps;
 		const dispatcher = new RpcInputDispatcher({ deps });
 
-		dispatcher.dispatch({ id: "prompt-1", type: "prompt", message: "ask extension" });
+		dispatcher.dispatch({ id: "prompt-1", type: "prompt", intentId: "intent-prompt-1", message: "ask extension" });
 		await flushMicrotasks();
 
 		expect(outputs).toEqual([
 			{
 				type: "extension_ui_request",
-				id: "ui-active",
+				id: "ui-1",
 				method: "input",
-				message: "Continue?",
+				title: "Continue?",
 			},
 		]);
 
-		dispatcher.dispatch({ type: "extension_ui_response", id: "ui-active", value: "continue" });
+		dispatcher.dispatch({ type: "extension_ui_response", id: "ui-1", value: "continue" });
 		await dispatcher.drain();
 
 		expect(outputs).toEqual([
 			{
 				type: "extension_ui_request",
-				id: "ui-active",
+				id: "ui-1",
 				method: "input",
-				message: "Continue?",
+				title: "Continue?",
 			},
 			{
 				id: "prompt-1",
+				intentId: "intent-prompt-1",
 				type: "response",
 				command: "prompt",
 				success: true,
@@ -279,13 +326,17 @@ describe("RpcInputDispatcher", () => {
 	});
 
 	test("malformed frames emit a parse error without ending the input reader", () => {
-		const { deps, outputs } = makeDeps(async command => ({
-			id: command.id,
-			type: "response",
-			command: "prompt",
-			success: true,
-			data: { agentInvoked: false },
-		}));
+		const { deps, outputs } = makeDeps(async command => {
+			if (command.type !== "prompt") throw new Error("unexpected command");
+			return {
+				id: command.id,
+				intentId: command.intentId,
+				type: "response",
+				command: "prompt",
+				success: true,
+				data: { agentInvoked: false },
+			};
+		});
 		const dispatcher = new RpcInputDispatcher({ deps });
 
 		dispatcher.dispatch(null);
@@ -307,7 +358,13 @@ describe("RpcInputDispatcher", () => {
 			started.push(command.type);
 			if (command.type === "abort_retry") {
 				await releaseFirst.promise;
-				return { id: command.id, type: "response", command: "abort_retry", success: true };
+				return {
+					id: command.id,
+					type: "response",
+					command: "abort_retry",
+					intentId: command.intentId,
+					success: true,
+				};
 			}
 			if (command.type === "get_state") {
 				return {
@@ -337,7 +394,7 @@ describe("RpcInputDispatcher", () => {
 		});
 		const dispatcher = new RpcInputDispatcher({ deps });
 
-		dispatcher.dispatch({ id: "first", type: "abort_retry" });
+		dispatcher.dispatch({ id: "first", type: "abort_retry", intentId: "intent-first" });
 		dispatcher.dispatch({ id: "second", type: "get_state" });
 		await flushMicrotasks();
 
@@ -359,14 +416,20 @@ describe("RpcInputDispatcher", () => {
 			started.push(command.type);
 			if (command.type === "abort_retry") throw new Error("retry controller exploded");
 			if (command.type === "set_auto_retry") {
-				return { id: command.id, type: "response", command: "set_auto_retry", success: true };
+				return {
+					id: command.id,
+					type: "response",
+					command: "set_auto_retry",
+					intentId: command.intentId,
+					success: true,
+				};
 			}
 			throw new Error(`unexpected command type: ${command.type}`);
 		});
 		const dispatcher = new RpcInputDispatcher({ deps });
 
-		dispatcher.dispatch({ id: "bad", type: "abort_retry" });
-		dispatcher.dispatch({ id: "next", type: "set_auto_retry", enabled: true });
+		dispatcher.dispatch({ id: "bad", type: "abort_retry", intentId: "intent-bad" });
+		dispatcher.dispatch({ id: "next", type: "set_auto_retry", intentId: "intent-next", enabled: true });
 		await dispatcher.drain();
 
 		expect(started).toEqual(["abort_retry", "set_auto_retry"]);
@@ -380,6 +443,7 @@ describe("RpcInputDispatcher", () => {
 			},
 			{
 				id: "next",
+				intentId: "intent-next",
 				type: "response",
 				command: "set_auto_retry",
 				success: true,
@@ -411,6 +475,7 @@ describe("RpcInputDispatcher", () => {
 			await tool.execute(`toolu_${command.id}`, {});
 			return {
 				id: command.id,
+				intentId: command.intentId,
 				type: "response",
 				command: "prompt",
 				success: true,
@@ -419,8 +484,8 @@ describe("RpcInputDispatcher", () => {
 		});
 		const dispatcher = new RpcInputDispatcher({ deps });
 
-		dispatcher.dispatch({ id: "active", type: "prompt", message: "active host tool" });
-		dispatcher.dispatch({ id: "queued", type: "prompt", message: "queued host tool" });
+		dispatcher.dispatch({ id: "active", type: "prompt", intentId: "intent-active", message: "active host tool" });
+		dispatcher.dispatch({ id: "queued", type: "prompt", intentId: "intent-queued", message: "queued host tool" });
 		await flushMicrotasks();
 
 		expect(started).toEqual(["active"]);
@@ -456,74 +521,43 @@ describe("RpcInputDispatcher", () => {
 	});
 
 	test("drain after EOF rejects active and future extension UI requests", async () => {
-		const disconnectMessage = "RPC client disconnected before extension UI response completed";
-		const pendingExtensionRequests = new RpcPendingExtensionRequests();
 		const started: string[] = [];
 		let depsRef: RpcInputFrameDeps;
-		const { deps, outputs } = makeDeps(
-			async command => {
-				if (command.type !== "prompt") throw new Error(`unexpected command type: ${command.type}`);
-				started.push(command.id ?? "");
-				await requestExtensionInput(depsRef, `${command.id}-dialog`, command.message);
-				return {
-					id: command.id,
-					type: "response",
-					command: "prompt",
-					success: true,
-					data: { agentInvoked: true },
-				};
-			},
-			{ pendingExtensionRequests },
-		);
+		const { deps, outputs } = makeDeps(async command => {
+			if (command.type !== "prompt") throw new Error(`unexpected command type: ${command.type}`);
+			started.push(command.id ?? "");
+			await requestExtensionInput(depsRef, `${command.id}-dialog`, command.message);
+			return {
+				intentId: command.intentId,
+				id: command.id,
+				type: "response",
+				command: "prompt",
+				success: true,
+				data: { agentInvoked: true },
+			};
+		});
 		depsRef = deps;
 		const dispatcher = new RpcInputDispatcher({ deps });
 
-		dispatcher.dispatch({ id: "active", type: "prompt", message: "active dialog" });
-		dispatcher.dispatch({ id: "queued", type: "prompt", message: "queued dialog" });
+		dispatcher.dispatch({ id: "active", type: "prompt", intentId: "intent-active", message: "active dialog" });
+		dispatcher.dispatch({ id: "queued", type: "prompt", intentId: "intent-queued", message: "queued dialog" });
 		await flushMicrotasks();
 
 		expect(started).toEqual(["active"]);
 		expect(outputs).toEqual([
 			{
 				type: "extension_ui_request",
-				id: "active-dialog",
+				id: "ui-1",
 				method: "input",
-				message: "active dialog",
+				title: "active dialog",
 			},
 		]);
 
-		pendingExtensionRequests.rejectAll(disconnectMessage);
+		deps.uiBroker.dispose();
 		await dispatcher.drain();
 
-		expect(started).toEqual(["active", "queued"]);
-		expect(outputs).toEqual([
-			{
-				type: "extension_ui_request",
-				id: "active-dialog",
-				method: "input",
-				message: "active dialog",
-			},
-			{
-				id: "active",
-				type: "response",
-				command: "prompt",
-				success: false,
-				error: disconnectMessage,
-			},
-			{
-				type: "extension_ui_request",
-				id: "queued-dialog",
-				method: "input",
-				message: "queued dialog",
-			},
-			{
-				id: "queued",
-				type: "response",
-				command: "prompt",
-				success: false,
-				error: disconnectMessage,
-			},
-		]);
+		expect(outputs.filter(output => "command" in output && output.command === "prompt")).toHaveLength(2);
+		expect(outputs.filter(output => "success" in output && output.success === true)).toHaveLength(2);
 	});
 });
 
@@ -562,7 +596,10 @@ describe("RpcShutdownCoordinator", () => {
 	test("deferred shutdown drains an in-flight background bash before performShutdown", async () => {
 		const { gate, deps, outputs, shutdown, recorder, coordinator } = makeBashHarness();
 
-		const awaited = dispatchRpcInputFrame({ id: "s1", type: "bash", command: "sleep 9999" }, deps);
+		const awaited = dispatchRpcInputFrame(
+			{ id: "s1", type: "bash", intentId: "intent-s1", command: "sleep 9999" },
+			deps,
+		);
 		expect(awaited).toBeUndefined();
 
 		// Extension calls pi.shutdown() while bash is in flight; the input loop
@@ -590,7 +627,10 @@ describe("RpcShutdownCoordinator", () => {
 	test("settle hook fires the deferred shutdown when no further client frames arrive", async () => {
 		const { gate, deps, outputs, shutdown, recorder } = makeBashHarness();
 
-		const awaited = dispatchRpcInputFrame({ id: "s2", type: "bash", command: "sleep 9999" }, deps);
+		const awaited = dispatchRpcInputFrame(
+			{ id: "s2", type: "bash", intentId: "intent-s2", command: "sleep 9999" },
+			deps,
+		);
 		expect(awaited).toBeUndefined();
 
 		// Shutdown requested mid-bash; the stdin loop is parked with no frames,

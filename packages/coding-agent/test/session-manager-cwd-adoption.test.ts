@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { removeWithRetries, TempDir } from "@oh-my-pi/pi-utils";
@@ -21,11 +22,15 @@ afterEach(async () => {
  */
 async function writeSession(cwd: string, sessionDir: string): Promise<string> {
 	const manager = SessionManager.create(cwd, sessionDir);
-	manager.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
-	await manager.rewriteEntries();
-	const file = manager.getSessionFile();
-	if (!file) throw new Error("expected a persisted session file");
-	return file;
+	try {
+		manager.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
+		await manager.rewriteEntries();
+		const file = manager.getSessionFile();
+		if (!file) throw new Error("expected a persisted session file");
+		return file;
+	} finally {
+		await manager.close();
+	}
 }
 
 describe("SessionManager cwd adoption on resume", () => {
@@ -42,7 +47,7 @@ describe("SessionManager cwd adoption on resume", () => {
 		await manager.setSessionFile(fileB);
 
 		expect(manager.getCwd()).toBe(path.resolve(projectB));
-		expect(manager.getSessionDir()).toBe(path.resolve(sessionsB));
+		expect(manager.getSessionDir()).toBe(await fs.realpath(sessionsB));
 		// New session/fork targets must follow the adopted directory, not the launch one.
 		expect(manager.getHeader()?.cwd).toBe(path.resolve(projectB));
 	});

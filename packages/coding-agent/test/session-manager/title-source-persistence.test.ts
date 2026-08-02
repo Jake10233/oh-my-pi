@@ -8,7 +8,7 @@ import {
 	type SessionHeader,
 	TITLE_CHANGE_ENTRY_TYPE,
 } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import { loadEntriesFromFile, loadSessionReadOnly } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage, type WriteTextAtomicOptions } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { SessionTitleUpdate } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
@@ -102,9 +102,10 @@ describe("session title source persistence", () => {
 			source: "auto",
 		});
 		expect(parseJsonLine(rawLines[1]).type).toBe("session");
-		const reopened = await SessionManager.open(sessionFile!);
-		expect(reopened.getSessionName()).toBe("Auto title");
-		expect(reopened.titleSource).toBe("auto");
+		const reopened = await loadSessionReadOnly(sessionFile!);
+		expect(reopened.header.title).toBe("Auto title");
+		expect(reopened.header.titleSource).toBe("auto");
+		await session.close();
 	});
 
 	it("persists user title source across reopen", async () => {
@@ -120,9 +121,10 @@ describe("session title source persistence", () => {
 		const entries = await loadEntriesFromFile(sessionFile!);
 		expect(getHeader(entries)?.titleSource).toBe("user");
 
-		const reopened = await SessionManager.open(sessionFile!);
-		expect(reopened.getSessionName()).toBe("Manual title");
-		expect(reopened.titleSource).toBe("user");
+		const reopened = await loadSessionReadOnly(sessionFile!);
+		expect(reopened.header.title).toBe("Manual title");
+		expect(reopened.header.titleSource).toBe("user");
+		await session.close();
 	});
 
 	it("loads legacy slotless files with header titles", async () => {
@@ -144,9 +146,9 @@ describe("session title source persistence", () => {
 		expect(getHeader(entries)?.title).toBe("Legacy title");
 		expect(getHeader(entries)?.titleSource).toBe("user");
 
-		const reopened = await SessionManager.open(file);
-		expect(reopened.getSessionName()).toBe("Legacy title");
-		expect(reopened.titleSource).toBe("user");
+		const reopened = await loadSessionReadOnly(file);
+		expect(reopened.header.title).toBe("Legacy title");
+		expect(reopened.header.titleSource).toBe("user");
 	});
 
 	it("renames slotted sessions by updating the fixed title slot and appending an audit entry", async () => {

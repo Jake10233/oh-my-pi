@@ -27,6 +27,7 @@ import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { SessionEntry } from "../session/session-entries";
 import { SessionManager, SessionPersistenceIndeterminateError } from "../session/session-manager";
+import { canonicalSessionIdentity } from "../session/session-writer-lease";
 import { getBundledAgent } from "../task/agents";
 import { type ExecutorOptions, runSubagentFollowUpTurn, runSubprocess } from "../task/executor";
 import { generateTaskName } from "../task/name-generator";
@@ -253,6 +254,15 @@ export interface VibeWaitOutcome {
 }
 
 /** Normalize a text fragment to one bounded roster/trace line. */
+function sameSessionFile(left: string | undefined | null, right: string | undefined | null): boolean {
+	if (!left || !right) return left === right;
+	try {
+		return canonicalSessionIdentity(left).lockKey === canonicalSessionIdentity(right).lockKey;
+	} catch {
+		return false;
+	}
+}
+
 function firstLine(text: string, max = 100): string {
 	return oneLineLabel(text, max);
 }
@@ -610,7 +620,7 @@ export class VibeSessionRegistry {
 	#registeredAgent(record: VibeRecord): AgentRef | undefined {
 		const ref = AgentRegistry.global().get(record.id);
 		if (ref?.kind !== "sub" || ref.parentId !== record.ownerId) return undefined;
-		if (record.childSessionFile && ref.sessionFile !== record.childSessionFile) return undefined;
+		if (record.childSessionFile && !sameSessionFile(ref.sessionFile, record.childSessionFile)) return undefined;
 		return ref;
 	}
 
@@ -720,7 +730,9 @@ export class VibeSessionRegistry {
 		if (expected !== undefined && existing !== undefined && existing !== expected) return;
 		if (
 			existing &&
-			(existing.kind !== "sub" || existing.parentId !== ownerId || existing.sessionFile !== childSessionFile)
+			(existing.kind !== "sub" ||
+				existing.parentId !== ownerId ||
+				!sameSessionFile(existing.sessionFile, childSessionFile))
 		) {
 			return;
 		}
@@ -816,7 +828,7 @@ export class VibeSessionRegistry {
 			const existingIsResumable =
 				existing?.kind === "sub" &&
 				existing.parentId === scope.ownerId &&
-				existing.sessionFile === childSessionFile &&
+				sameSessionFile(existing.sessionFile, childSessionFile) &&
 				(existing.status === "idle" || existing.status === "parked");
 			const blockedByCollision = Boolean(existing && !existingIsResumable);
 			const { agent, modelOverride } = this.#resolveWorker(session, spawn.cli);
@@ -953,14 +965,14 @@ export class VibeSessionRegistry {
 	async send(session: ToolSession, args: { session: string; message: string }): Promise<VibeSendOutcome> {
 		const scope = this.ownerScope(session);
 		const record = this.#record(scope, args.session);
-		if (record.state === "dead") {
-			throw new ToolError(`Vibe session "${record.id}" is dead. Spawn a new one with vibe_spawn.`);
-		}
 		const message = args.message.trim();
 		if (!message) throw new ToolError("Message must not be empty.");
 		const registered = this.#registeredAgent(record);
 		if (AgentRegistry.global().get(record.id) && !registered) {
 			throw new ToolError(`Vibe session "${record.id}" no longer resolves to this parent session.`);
+		}
+		if (record.state === "dead") {
+			throw new ToolError(`Vibe session "${record.id}" is dead. Spawn a new one with vibe_spawn.`);
 		}
 
 		if (record.turn) {
@@ -1404,7 +1416,6 @@ export class VibeSessionRegistry {
 			record.state = "dead";
 			return;
 		}
-		// Only an idle/parked ref with this parent's exact child file is resumable.
 		const registered = this.#registeredAgent(record);
 		record.state = registered && (registered.status === "idle" || registered.status === "parked") ? "idle" : "dead";
 		if (record.state === "dead") {

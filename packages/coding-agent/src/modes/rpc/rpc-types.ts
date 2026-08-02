@@ -25,77 +25,152 @@ import type { RpcMessagesPage } from "./rpc-messages";
 // RPC Commands (stdin)
 // ============================================================================
 
+export type RpcProtocolVersion = 2;
+
+/** Opaque non-empty id used to deduplicate a mutating command. Runtime validation is required at the wire boundary. */
+export type RpcIntentId = string;
+export const RPC_INTENT_ID_MAX_BYTES = 256;
+export function isRpcIntentId(value: unknown): value is RpcIntentId {
+	return (
+		typeof value === "string" &&
+		value.length > 0 &&
+		value.trim() === value &&
+		new TextEncoder().encode(value).byteLength <= RPC_INTENT_ID_MAX_BYTES
+	);
+}
+export function makeRpcIntentId(value: string): RpcIntentId {
+	if (!isRpcIntentId(value)) throw new Error("intentId must be a non-empty string of at most 256 UTF-8 bytes");
+	return value;
+}
+
+type NoProperties = Record<never, never>;
+type RpcMutation<T extends string, P extends object = NoProperties> = {
+	id?: string;
+	type: T;
+	intentId: RpcIntentId;
+} & P;
+type RpcRead<T extends string, P extends object = NoProperties> = { id?: string; type: T } & P;
+
+export type RpcReadCommandType =
+	| "get_capabilities"
+	| "get_state"
+	| "get_available_commands"
+	| "get_subagents"
+	| "get_subagent_messages"
+	| "get_available_models"
+	| "get_session_stats"
+	| "get_branch_messages"
+	| "get_last_assistant_text"
+	| "get_messages"
+	| "get_messages_page"
+	| "get_login_providers"
+	| "get_intent_status";
+
+export type RpcMutatingCommandType =
+	| "prompt"
+	| "steer"
+	| "follow_up"
+	| "abort"
+	| "abort_and_prompt"
+	| "new_session"
+	| "set_fast_mode"
+	| "set_todos"
+	| "set_host_tools"
+	| "set_host_uri_schemes"
+	| "set_subagent_subscription"
+	| "set_model"
+	| "cycle_model"
+	| "set_thinking_level"
+	| "cycle_thinking_level"
+	| "set_steering_mode"
+	| "set_follow_up_mode"
+	| "set_interrupt_mode"
+	| "compact"
+	| "set_auto_compaction"
+	| "set_auto_retry"
+	| "abort_retry"
+	| "bash"
+	| "abort_bash"
+	| "export_html"
+	| "switch_session"
+	| "branch"
+	| "set_session_name"
+	| "handoff"
+	| "login"
+	| "invoke_command";
+
+export interface RpcInvokeCommandRequest {
+	commandCatalogId: string;
+	commandId: string;
+	/** Bounded raw suffix after the advertised invocation token. */
+	arguments: string;
+}
+
+export interface RpcInvokeCommandResult {
+	consumedLocally: boolean;
+	agentInvoked: boolean;
+}
+
+export interface RpcGetIntentStatusRequest {
+	originSessionId: string;
+	intentId: RpcIntentId;
+}
+
 export type RpcCommand =
-	// Protocol
-	| { id?: string; type: "negotiate_protocol"; protocolVersion: number }
-
-	// Prompting
-	| { id?: string; type: "prompt"; message: string; images?: ImageContent[]; streamingBehavior?: "steer" | "followUp" }
-	| { id?: string; type: "steer"; message: string; images?: ImageContent[] }
-	| { id?: string; type: "follow_up"; message: string; images?: ImageContent[] }
-	| { id?: string; type: "abort" }
-	| { id?: string; type: "abort_and_prompt"; message: string; images?: ImageContent[] }
-	| { id?: string; type: "new_session"; parentSession?: string }
-
-	// State
-	| { id?: string; type: "get_state" }
-	| { id?: string; type: "set_fast_mode"; enabled: boolean }
-	| { id?: string; type: "get_available_commands" }
-	| { id?: string; type: "set_todos"; phases: TodoPhase[] }
-	| { id?: string; type: "set_host_tools"; tools: RpcHostToolDefinition[] }
-	| { id?: string; type: "set_host_uri_schemes"; schemes: RpcHostUriSchemeDefinition[] }
-	| { id?: string; type: "set_subagent_subscription"; level: RpcSubagentSubscriptionLevel }
-	| { id?: string; type: "get_subagents" }
-	| { id?: string; type: "get_subagent_messages"; subagentId?: string; sessionFile?: string; fromByte?: number }
-
-	// Model
-	| { id?: string; type: "set_model"; provider: string; modelId: string }
-	| { id?: string; type: "cycle_model" }
-	| { id?: string; type: "get_available_models" }
-
-	// Thinking
-	| { id?: string; type: "set_thinking_level"; level: ThinkingLevel }
-	| { id?: string; type: "cycle_thinking_level" }
-
-	// Queue modes
-	| { id?: string; type: "set_steering_mode"; mode: "all" | "one-at-a-time" }
-	| { id?: string; type: "set_follow_up_mode"; mode: "all" | "one-at-a-time" }
-	| { id?: string; type: "set_interrupt_mode"; mode: "immediate" | "wait" }
-
-	// Compaction
-	| { id?: string; type: "compact"; customInstructions?: string }
-	| { id?: string; type: "set_auto_compaction"; enabled: boolean }
-
-	// Retry
-	| { id?: string; type: "set_auto_retry"; enabled: boolean }
-	| { id?: string; type: "abort_retry" }
-
-	// Bash
-	| { id?: string; type: "bash"; command: string }
-	| { id?: string; type: "abort_bash" }
-
-	// Session
-	| { id?: string; type: "get_session_stats" }
-	| { id?: string; type: "export_html"; outputPath?: string }
-	| { id?: string; type: "switch_session"; sessionPath: string }
-	| { id?: string; type: "branch"; entryId: string }
-	| { id?: string; type: "get_branch_messages" }
-	| { id?: string; type: "get_last_assistant_text" }
-	| { id?: string; type: "set_session_name"; name: string }
-	| { id?: string; type: "handoff"; customInstructions?: string }
-
-	// Messages
-	| { id?: string; type: "get_messages" }
-	| { id?: string; type: "get_messages_page"; cursor?: string; limit?: number }
-
-	// Login
-	| { id?: string; type: "get_login_providers" }
-	| { id?: string; type: "login"; providerId: string };
-
+	| RpcMutation<"prompt", { message: string; images?: ImageContent[] }>
+	| RpcMutation<"steer", { message: string; images?: ImageContent[] }>
+	| RpcMutation<"follow_up", { message: string; images?: ImageContent[] }>
+	| RpcMutation<"abort">
+	| RpcMutation<"abort_and_prompt", { message: string; images?: ImageContent[] }>
+	| RpcMutation<"new_session", { parentSession?: string }>
+	| RpcRead<"get_capabilities">
+	| RpcRead<"get_state">
+	| RpcMutation<"set_fast_mode", { enabled: boolean }>
+	| RpcRead<"get_available_commands">
+	| RpcRead<"get_intent_status", RpcGetIntentStatusRequest>
+	| RpcMutation<"set_todos", { phases: TodoPhase[] }>
+	| RpcMutation<"set_host_tools", { tools: RpcHostToolDefinition[] }>
+	| RpcMutation<"set_host_uri_schemes", { schemes: RpcHostUriSchemeDefinition[] }>
+	| RpcMutation<"set_subagent_subscription", { level: RpcSubagentSubscriptionLevel }>
+	| RpcRead<"get_subagents">
+	| RpcRead<"get_subagent_messages", { subagentId?: string; sessionFile?: string; fromByte?: number }>
+	| RpcMutation<"set_model", { provider: string; modelId: string }>
+	| RpcMutation<"cycle_model">
+	| RpcRead<"get_available_models">
+	| RpcMutation<"set_thinking_level", { level: ThinkingLevel }>
+	| RpcMutation<"cycle_thinking_level">
+	| RpcMutation<"set_steering_mode", { mode: "all" | "one-at-a-time" }>
+	| RpcMutation<"set_follow_up_mode", { mode: "all" | "one-at-a-time" }>
+	| RpcMutation<"set_interrupt_mode", { mode: "immediate" | "wait" }>
+	| RpcMutation<"compact", { customInstructions?: string }>
+	| RpcMutation<"set_auto_compaction", { enabled: boolean }>
+	| RpcMutation<"set_auto_retry", { enabled: boolean }>
+	| RpcMutation<"abort_retry">
+	| RpcMutation<"bash", { command: string }>
+	| RpcMutation<"abort_bash">
+	| RpcRead<"get_session_stats">
+	| RpcMutation<"export_html", { outputPath?: string }>
+	| RpcMutation<"switch_session", { sessionPath: string }>
+	| RpcMutation<"branch", { entryId: string }>
+	| RpcRead<"get_branch_messages">
+	| RpcRead<"get_last_assistant_text">
+	| RpcMutation<"set_session_name", { name: string }>
+	| RpcMutation<"handoff", { customInstructions?: string }>
+	| RpcRead<"get_messages">
+	| RpcRead<"get_messages_page", { cursor?: string; limit?: number }>
+	| RpcRead<"get_login_providers">
+	| RpcMutation<"login", { providerId: string }>
+	| RpcMutation<"invoke_command", RpcInvokeCommandRequest>;
 // ============================================================================
 // RPC State
 // ============================================================================
 
+export interface RpcCapabilities {
+	protocolVersion: RpcProtocolVersion;
+	commands: string[];
+	extensionUi: boolean;
+	intentPersistence: "durable" | "process" | "unavailable";
+}
 export interface RpcSessionState {
 	model?: Model;
 	thinkingLevel: ThinkingLevel | undefined;
@@ -138,15 +213,26 @@ export interface RpcAvailableCommandsUpdateFrame {
 export interface RpcPromptResultFrame {
 	type: "prompt_result";
 	id?: string;
+	intentId: RpcIntentId;
 	agentInvoked: boolean;
 }
 
 export interface RpcReadyFrame {
 	type: "ready";
-	protocolVersion: 1;
-	supportedProtocolVersions: [1, 2];
+	protocolVersion: RpcProtocolVersion;
 	maxFrameBytes: number;
 	maxReassembledFrameBytes: number;
+}
+
+export interface RpcStartupErrorFrame {
+	type: "startup_error";
+	protocolVersion: 2;
+	error: {
+		code: "conversation_in_use";
+		message: string;
+		sessionPath: string;
+		ownerPid?: number;
+	};
 }
 
 export interface RpcChunkFrame {
@@ -192,155 +278,116 @@ export interface RpcSubagentMessagesResult {
 // RPC Responses (stdout)
 // ============================================================================
 
+export type RpcErrorCode =
+	| "conversation_in_use"
+	| "intent_conflict"
+	| "stale_session"
+	| "stale_catalog"
+	| "capability_unavailable"
+	| "internal_error"
+	| "operation_failed"
+	| "invalid_request"
+	| "invalid_intent"
+	| "unknown"
+	| "duplicate"
+	| "backpressure"
+	| "session_busy";
 // Success responses with data
+export type RpcMutationSuccess<C extends RpcMutatingCommandType, D = undefined> = {
+	id?: string;
+	type: "response";
+	command: C;
+	success: true;
+	intentId: RpcIntentId;
+} & (D extends undefined ? NoProperties : { data: D });
+export type RpcReadSuccess<C extends string, D = undefined> = {
+	id?: string;
+	type: "response";
+	command: C;
+	success: true;
+} & (D extends undefined ? NoProperties : { data: D });
+export type RpcMutationError = {
+	id?: string;
+	type: "response";
+	command: RpcMutatingCommandType;
+	success: false;
+	intentId: RpcIntentId;
+	error: string;
+	code?: RpcErrorCode;
+};
+export type RpcReadError = {
+	id?: string;
+	type: "response";
+	command: RpcReadCommandType;
+	success: false;
+	error: string;
+	code?: RpcErrorCode;
+};
+
+export type RpcGetIntentStatusResult = RpcIntentStatusResult;
+
+export interface RpcIntentStatusResult {
+	originSessionId: string;
+	intentId: RpcIntentId;
+	outcome: "duplicate" | "current" | "unknown";
+	status?: "accepted" | "applied" | "failed";
+	persistence: "durable" | "process" | "unavailable";
+	poisoned: boolean;
+}
+
 export type RpcResponse =
-	// Protocol
-	| {
-			id?: string;
-			type: "response";
-			command: "negotiate_protocol";
-			success: true;
-			data: { protocolVersion: 2 };
-	  }
-
-	// Prompting (async - events follow)
-	| { id?: string; type: "response"; command: "prompt"; success: true; data?: { agentInvoked: boolean } }
-	| { id?: string; type: "response"; command: "steer"; success: true }
-	| { id?: string; type: "response"; command: "follow_up"; success: true }
-	| { id?: string; type: "response"; command: "abort"; success: true }
-	| { id?: string; type: "response"; command: "abort_and_prompt"; success: true }
-	| { id?: string; type: "response"; command: "new_session"; success: true; data: { cancelled: boolean } }
-
-	// State
-	| { id?: string; type: "response"; command: "get_state"; success: true; data: RpcSessionState }
-	| {
-			id?: string;
-			type: "response";
-			command: "set_fast_mode";
-			success: true;
-			data: { enabled: boolean; active: boolean };
-	  }
-	| {
-			id?: string;
-			type: "response";
-			command: "get_available_commands";
-			success: true;
-			data: { commands: RpcAvailableSlashCommand[] };
-	  }
-	| { id?: string; type: "response"; command: "set_todos"; success: true; data: { todoPhases: TodoPhase[] } }
-	| { id?: string; type: "response"; command: "set_host_tools"; success: true; data: { toolNames: string[] } }
-	| { id?: string; type: "response"; command: "set_host_uri_schemes"; success: true; data: { schemes: string[] } }
-	| {
-			id?: string;
-			type: "response";
-			command: "set_subagent_subscription";
-			success: true;
-			data: { level: RpcSubagentSubscriptionLevel };
-	  }
-	| {
-			id?: string;
-			type: "response";
-			command: "get_subagents";
-			success: true;
-			data: { subagents: RpcSubagentSnapshot[] };
-	  }
-	| {
-			id?: string;
-			type: "response";
-			command: "get_subagent_messages";
-			success: true;
-			data: RpcSubagentMessagesResult;
-	  }
-
-	// Model
-	| {
-			id?: string;
-			type: "response";
-			command: "set_model";
-			success: true;
-			data: Model;
-	  }
-	| {
-			id?: string;
-			type: "response";
-			command: "cycle_model";
-			success: true;
-			data: { model: Model; thinkingLevel: ThinkingLevel | undefined; isScoped: boolean } | null;
-	  }
-	| {
-			id?: string;
-			type: "response";
-			command: "get_available_models";
-			success: true;
-			data: { models: Model[] };
-	  }
-
-	// Thinking
-	| { id?: string; type: "response"; command: "set_thinking_level"; success: true }
-	| {
-			id?: string;
-			type: "response";
-			command: "cycle_thinking_level";
-			success: true;
-			data: { level: Effort } | null;
-	  }
-
-	// Queue modes
-	| { id?: string; type: "response"; command: "set_steering_mode"; success: true }
-	| { id?: string; type: "response"; command: "set_follow_up_mode"; success: true }
-	| { id?: string; type: "response"; command: "set_interrupt_mode"; success: true }
-
-	// Compaction
-	| { id?: string; type: "response"; command: "compact"; success: true; data: CompactionResult }
-	| { id?: string; type: "response"; command: "set_auto_compaction"; success: true }
-
-	// Retry
-	| { id?: string; type: "response"; command: "set_auto_retry"; success: true }
-	| { id?: string; type: "response"; command: "abort_retry"; success: true }
-
-	// Bash
-	| { id?: string; type: "response"; command: "bash"; success: true; data: BashResult }
-	| { id?: string; type: "response"; command: "abort_bash"; success: true }
-
-	// Session
-	| { id?: string; type: "response"; command: "get_session_stats"; success: true; data: SessionStats }
-	| { id?: string; type: "response"; command: "export_html"; success: true; data: { path: string } }
-	| { id?: string; type: "response"; command: "switch_session"; success: true; data: { cancelled: boolean } }
-	| { id?: string; type: "response"; command: "branch"; success: true; data: { text: string; cancelled: boolean } }
-	| {
-			id?: string;
-			type: "response";
-			command: "get_branch_messages";
-			success: true;
-			data: { messages: Array<{ entryId: string; text: string }> };
-	  }
-	| {
-			id?: string;
-			type: "response";
-			command: "get_last_assistant_text";
-			success: true;
-			data: { text: string | null };
-	  }
-	| { id?: string; type: "response"; command: "set_session_name"; success: true }
-	| { id?: string; type: "response"; command: "handoff"; success: true; data: RpcHandoffResult | null }
-
-	// Messages
-	| { id?: string; type: "response"; command: "get_messages"; success: true; data: { messages: AgentMessage[] } }
-	| { id?: string; type: "response"; command: "get_messages_page"; success: true; data: RpcMessagesPage }
-
-	// Login
-	| {
-			id?: string;
-			type: "response";
-			command: "get_login_providers";
-			success: true;
-			data: { providers: Array<{ id: string; name: string; available: boolean; authenticated: boolean }> };
-	  }
-	| { id?: string; type: "response"; command: "login"; success: true; data: { providerId: string } }
-
-	// Error response (any command can fail); `code` is an optional machine-readable reason.
-	| { id?: string; type: "response"; command: string; success: false; error: string; code?: string };
-
+	| RpcMutationSuccess<"prompt", { agentInvoked: boolean }>
+	| RpcMutationSuccess<"steer">
+	| RpcMutationSuccess<"follow_up">
+	| RpcMutationSuccess<"abort">
+	| RpcMutationSuccess<"abort_and_prompt">
+	| RpcMutationSuccess<"new_session", { cancelled: boolean }>
+	| RpcReadSuccess<"get_capabilities", RpcCapabilities>
+	| RpcReadSuccess<"get_state", RpcSessionState>
+	| RpcMutationSuccess<"set_fast_mode", { enabled: boolean; active: boolean }>
+	| RpcReadSuccess<"get_available_commands", { commands: RpcAvailableSlashCommand[] }>
+	| RpcReadSuccess<"get_intent_status", RpcIntentStatusResult>
+	| RpcMutationSuccess<"set_todos", { todoPhases: TodoPhase[] }>
+	| RpcMutationSuccess<"set_host_tools", { toolNames: string[] }>
+	| RpcMutationSuccess<"set_host_uri_schemes", { schemes: string[] }>
+	| RpcMutationSuccess<"set_subagent_subscription", { level: RpcSubagentSubscriptionLevel }>
+	| RpcReadSuccess<"get_subagents", { subagents: RpcSubagentSnapshot[] }>
+	| RpcReadSuccess<"get_subagent_messages", RpcSubagentMessagesResult>
+	| RpcMutationSuccess<"set_model", Model>
+	| RpcMutationSuccess<
+			"cycle_model",
+			{ model: Model; thinkingLevel: ThinkingLevel | undefined; isScoped: boolean } | null
+	  >
+	| RpcReadSuccess<"get_available_models", { models: Model[] }>
+	| RpcMutationSuccess<"set_thinking_level">
+	| RpcMutationSuccess<"cycle_thinking_level", { level: Effort } | null>
+	| RpcMutationSuccess<"set_steering_mode">
+	| RpcMutationSuccess<"set_follow_up_mode">
+	| RpcMutationSuccess<"set_interrupt_mode">
+	| RpcMutationSuccess<"compact", CompactionResult>
+	| RpcMutationSuccess<"set_auto_compaction">
+	| RpcMutationSuccess<"set_auto_retry">
+	| RpcMutationSuccess<"abort_retry">
+	| RpcMutationSuccess<"bash", BashResult>
+	| RpcMutationSuccess<"abort_bash">
+	| RpcReadSuccess<"get_session_stats", SessionStats>
+	| RpcMutationSuccess<"export_html", { path: string }>
+	| RpcMutationSuccess<"switch_session", { cancelled: boolean }>
+	| RpcMutationSuccess<"branch", { text: string; cancelled: boolean }>
+	| RpcReadSuccess<"get_branch_messages", { messages: Array<{ entryId: string; text: string }> }>
+	| RpcReadSuccess<"get_last_assistant_text", { text: string | null }>
+	| RpcMutationSuccess<"set_session_name">
+	| RpcMutationSuccess<"handoff", RpcHandoffResult | null>
+	| RpcReadSuccess<"get_messages", { messages: AgentMessage[] }>
+	| RpcReadSuccess<"get_messages_page", RpcMessagesPage>
+	| RpcReadSuccess<
+			"get_login_providers",
+			{ providers: Array<{ id: string; name: string; available: boolean; authenticated: boolean }> }
+	  >
+	| RpcMutationSuccess<"login", { providerId: string }>
+	| RpcMutationSuccess<"invoke_command", RpcInvokeCommandResult>
+	| RpcMutationError
+	| RpcReadError;
 // ============================================================================
 // Subagent Events (stdout)
 // ============================================================================

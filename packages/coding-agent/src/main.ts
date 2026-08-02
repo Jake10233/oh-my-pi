@@ -81,6 +81,7 @@ import {
 	persistForeignSession,
 } from "./session/foreign-session-import";
 import type { ForeignSessionInfo, ForeignSessionSource, ForeignSessionStore } from "./session/foreign-session-store";
+import { isSessionInUseError } from "./session/session-errors";
 import { resolveResumableSession, type SessionInfo } from "./session/session-listing";
 import { SessionManager } from "./session/session-manager";
 import { executeBuiltinSlashCommand } from "./slash-commands/builtin-registry";
@@ -375,33 +376,41 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 	return async cwd => {
 		const nextSettings = await args.settings.cloneForCwd(cwd);
 		const nextSessionManager = SessionManager.create(cwd, args.sessionDir);
-		const agentId = `acp:${nextSessionManager.getSessionId()}`;
-		// `baseOptions.titleSystemPrompt` is resolved from the launch cwd; an ACP
-		// host can open `session/new` for any client-supplied workspace, so
-		// re-discover `TITLE_SYSTEM.md` against THIS session's `cwd` to keep the
-		// replan-driven title refresh consistent with the target project's
-		// policy (PR #3736 follow-up).
-		const titleSystemPromptSource = discoverTitleSystemPromptFile(cwd);
-		const titleSystemPrompt = await resolvePromptInput(titleSystemPromptSource, "title system prompt");
-		const { session: nextSession } = await args.createSession({
-			...args.baseOptions,
-			cwd,
-			sessionManager: nextSessionManager,
-			settings: nextSettings,
-			authStorage: args.authStorage,
-			modelRegistry: args.modelRegistry,
-			agentId,
-			// Preserve reserve-policy confirmation until ACP capabilities are known
-			// without enabling AskTool or other UI-only session behavior.
-			deferUsageReserveConfirmation: true,
-			enableMCP: false,
-			titleSystemPrompt,
-		});
-		if (args.parsedArgs.apiKey && !args.baseOptions.model && nextSession.model) {
-			args.authStorage.setRuntimeApiKey(nextSession.model.provider, args.parsedArgs.apiKey);
+		let nextSession: AgentSession | undefined;
+		try {
+			const agentId = `acp:${nextSessionManager.getSessionId()}`;
+			// `baseOptions.titleSystemPrompt` is resolved from the launch cwd; an ACP
+			// host can open `session/new` for any client-supplied workspace, so
+			// re-discover `TITLE_SYSTEM.md` against THIS session's `cwd` to keep the
+			// replan-driven title refresh consistent with the target project's
+			// policy (PR #3736 follow-up).
+			const titleSystemPromptSource = discoverTitleSystemPromptFile(cwd);
+			const titleSystemPrompt = await resolvePromptInput(titleSystemPromptSource, "title system prompt");
+			({ session: nextSession } = await args.createSession({
+				...args.baseOptions,
+				cwd,
+				sessionManager: nextSessionManager,
+				settings: nextSettings,
+				authStorage: args.authStorage,
+				modelRegistry: args.modelRegistry,
+				agentId,
+				deferUsageReserveConfirmation: true,
+				enableMCP: false,
+				titleSystemPrompt,
+			}));
+			if (args.parsedArgs.apiKey && !args.baseOptions.model && nextSession.model) {
+				args.authStorage.setRuntimeApiKey(nextSession.model.provider, args.parsedArgs.apiKey);
+			}
+			applyExtensionFlags(nextSession.extensionRunner, args.rawArgs);
+			return nextSession;
+		} catch (error) {
+			if (nextSession) {
+				await nextSession.dispose().catch(() => undefined);
+			} else {
+				await nextSessionManager.close().catch(() => undefined);
+			}
+			throw error;
 		}
-		applyExtensionFlags(nextSession.extensionRunner, args.rawArgs);
-		return nextSession;
 	};
 }
 
@@ -565,6 +574,30 @@ export class SessionResolutionError extends Error {
 	}
 }
 
+function sessionInUseMessage(error: { sessionPath?: string; ownerPid?: number }): string {
+	const owner = error.ownerPid ? ` (owner PID ${error.ownerPid})` : "";
+	return `Conversation is in use${owner}: ${error.sessionPath ?? "unknown session"}. Attach to or close the running OMP process.`;
+}
+
+export async function writeRpcStartupError(error: {
+	sessionPath?: string;
+	ownerPid?: number;
+	message?: string;
+}): Promise<void> {
+	const frame = {
+		type: "startup_error" as const,
+		protocolVersion: 2 as const,
+		error: {
+			code: "conversation_in_use" as const,
+			message: error.message ?? sessionInUseMessage(error),
+			sessionPath: error.sessionPath ?? "",
+			...(error.ownerPid ? { ownerPid: error.ownerPid } : {}),
+		},
+	};
+	await new Promise<void>((resolve, reject) => {
+		process.stdout.write(`${JSON.stringify(frame)}\n`, err => (err ? reject(err) : resolve()));
+	});
+}
 function resolveForeignSessionSource(
 	parsed: Pick<Args, "continue" | "fork" | "fromClaude" | "fromCodex" | "noSession" | "resume">,
 ): ForeignSessionSource | undefined {
@@ -795,11 +828,19 @@ export async function createSessionManager(
 	// buildSessionOptions restores the session's model/thinking instead of
 	// overriding them with CLI defaults.
 	if (activeSettings.get("autoResume")) {
-		const manager = await SessionManager.continueRecent(cwd, parsed.sessionDir);
-		if (manager.getEntries().length > 0) {
-			parsed.continue = true;
+		try {
+			const manager = await SessionManager.continueRecent(cwd, parsed.sessionDir);
+			if (manager.getEntries().length > 0) {
+				parsed.continue = true;
+			}
+			return manager;
+		} catch (error) {
+			if (!isSessionInUseError(error)) throw error;
+			process.stderr.write(
+				`${chalk.yellow(`Warning: ${sessionInUseMessage(error)} Starting a new conversation instead.`)}\n`,
+			);
+			return SessionManager.create(cwd, parsed.sessionDir);
 		}
-		return manager;
 	}
 	// Default case (new session) returns undefined, SDK will create one
 	return undefined;
@@ -1362,6 +1403,23 @@ export async function runRootCommand(
 			);
 		}
 	} catch (error: unknown) {
+		if (isSessionInUseError(error)) {
+			if (isProtocolMode && (mode === "rpc" || mode === "rpc-ui")) {
+				await writeRpcStartupError(error);
+			} else {
+				process.stderr.write(`${chalk.red(`Error: ${sessionInUseMessage(error)}`)}\n`);
+			}
+			process.exitCode = 1;
+			stopStartupWatchdog();
+			if (rpcInput) {
+				try {
+					await rpcInput.cancel();
+				} catch {
+					// Startup already failed; releasing the singleton stdin reader is best-effort.
+				}
+			}
+			return;
+		}
 		if (error instanceof SessionResolutionError) {
 			process.stderr.write(`${chalk.red(`Error: ${error.message}`)}\n`);
 			if (error.hint) {

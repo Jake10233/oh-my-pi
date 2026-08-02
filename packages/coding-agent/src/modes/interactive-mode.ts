@@ -430,8 +430,11 @@ export function renderSubagentHudLines(sessions: ObservableSession[], columns: n
 }
 
 export class InteractiveMode implements InteractiveModeContext {
+	get sessionPeerUiBroker(): InteractiveModeContext["sessionPeerUiBroker"] {
+		return this.session.getOrCreateSessionPeerUiBroker();
+	}
 	session: AgentSession;
-	sessionManager: SessionManager;
+	readonly sessionManager: SessionManager;
 	settings: Settings;
 	keybindings: KeybindingsManager;
 	agent: Agent;

@@ -14,6 +14,8 @@ import { CollabHost } from "@oh-my-pi/pi-coding-agent/collab/host";
 import { COLLAB_PROTO, type CollabFrame, parseCollabLink } from "@oh-my-pi/pi-coding-agent/collab/protocol";
 import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { SessionPeerUiBroker } from "@oh-my-pi/pi-coding-agent/session/session-peer-ui";
+import { attachCollabCore } from "./helpers/core-fake";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
 
 // In-memory transport: FakeWebSocket + InMemoryRelay (see ./helpers/in-memory-relay)
@@ -44,7 +46,7 @@ function makeHostContext(): HostHarness {
 				header: { type: "session", id: "sess-1", timestamp: new Date().toISOString(), cwd: "/tmp" },
 				entries: [],
 			}),
-			onEntryAppended: undefined,
+			subscribeEntryAppended: () => () => {},
 		},
 		session: {
 			isStreaming: false,
@@ -73,8 +75,28 @@ function makeHostContext(): HostHarness {
 		},
 		ui: { requestRender: () => {} },
 		showStatus: () => {},
+		sessionPeerUiBroker: new SessionPeerUiBroker({ originSessionId: "sess-1", generation: 0 }),
 		collabHost: undefined,
 	} as unknown as InteractiveModeContext;
+	attachCollabCore(
+		ctx.session as unknown as Record<string, unknown>,
+		{
+			sessionId: "sess-1",
+			header: { type: "session", id: "sess-1", timestamp: new Date().toISOString(), cwd: "/tmp" },
+			history: { entries: [] },
+			state: { streaming: false, aborting: false, queuedMessageCount: 0 },
+		},
+		{
+			prompt: async () => {
+				const details = { from: "writer" };
+				prompts.push(details);
+				for (const waiter of promptWaiters.splice(0)) waiter(details);
+			},
+			abort: async () => {
+				aborts.count++;
+			},
+		},
+	);
 	const nextPrompt = (): Promise<{ from?: string }> => {
 		const { promise, resolve } = Promise.withResolvers<{ from?: string }>();
 		promptWaiters.push(resolve);
@@ -222,9 +244,11 @@ describe("collab read-only links", () => {
 		const request = await guest.nextFrame();
 		if (request.t !== "ui-request") throw new Error(`expected ui-request, got ${request.t}`);
 		expect(request.request).toMatchObject({ kind: "select", title: "Continue?", options: ["Yes"] });
+		expect(harness.ctx.sessionPeerUiBroker?.pendingSnapshot).toHaveLength(1);
 
 		guest.socket.send({ t: "ui-response", reqId: request.request.reqId, value: "Yes" });
 		expect(await pending).toEqual({ kind: "answered", value: "Yes" });
+		expect(harness.ctx.sessionPeerUiBroker?.pendingSnapshot).toHaveLength(0);
 		const end = await guest.nextFrame();
 		expect(end).toEqual({ t: "ui-request-end", reqId: request.request.reqId });
 	});

@@ -74,7 +74,7 @@ export async function selectSession(
 					options.allowDelete === false
 						? undefined
 						: async (session: SessionInfo) => {
-								await storage.deleteSessionWithArtifacts(session.path);
+								await SessionManager.deletePersistedSession(session.path, storage);
 								return true;
 							},
 				historyMatcher,

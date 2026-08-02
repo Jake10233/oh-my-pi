@@ -213,6 +213,29 @@ describe("AgentSession handoff", () => {
 		});
 
 		await session.dispose();
+		sessionManager = SessionManager.create(tempDir.path(), tempDir.path());
+		sessionManager.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: "seed" }],
+			timestamp: Date.now() - 2,
+		});
+		sessionManager.appendMessage({
+			role: "assistant",
+			content: [{ type: "text", text: "seed response" }],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			stopReason: "stop",
+			usage: {
+				input: 16,
+				output: 8,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 24,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			timestamp: Date.now() - 1,
+		});
 		session = new AgentSession({
 			agent: new Agent({
 				initialState: {
@@ -292,6 +315,31 @@ describe("AgentSession handoff", () => {
 			return stream;
 		};
 		await session.dispose();
+		// AgentSession.dispose() closes and releases its SessionManager; create a
+		// fresh writer rather than reusing the ownership-invalid fixture manager.
+		sessionManager = SessionManager.create(tempDir.path(), tempDir.path());
+		sessionManager.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: "seed" }],
+			timestamp: Date.now() - 2,
+		});
+		sessionManager.appendMessage({
+			role: "assistant",
+			content: [{ type: "text", text: "seed response" }],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			stopReason: "stop",
+			usage: {
+				input: 1,
+				output: 1,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 2,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			timestamp: Date.now() - 1,
+		});
 		session = new AgentSession({
 			agent: new Agent({
 				initialState: {

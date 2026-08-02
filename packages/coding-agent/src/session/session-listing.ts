@@ -3,9 +3,11 @@ import * as path from "node:path";
 import type { Message } from "@oh-my-pi/pi-ai";
 import { getAgentDir as getDefaultAgentDir, logger, parseJsonlLenient, toError } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "lru-cache/raw";
+import { isSessionInUseError } from "./session-errors";
+import { withCoherentReadOnlyRange } from "./session-loader";
 import { computeDefaultSessionDir } from "./session-paths";
 import { FileSessionStorage, type SessionStorage, type SessionStorageStat } from "./session-storage";
-
+import { canonicalSessionIdentity, SessionWriterLease } from "./session-writer-lease";
 /**
  * Coarse lifecycle status of a session, derived from its last persisted message.
  *
@@ -398,64 +400,68 @@ async function scanSessionFile(
 	try {
 		stat = storage.statSync(file);
 	} catch {
-		// Missing/unstatable file: no stat identity to cache under.
 		return undefined;
 	}
 	const cache = getSessionScanCache(storage);
-	// `withStatus` changes what a scan reads (tail window) and returns, so the
-	// two variants are cached under distinct keys.
 	const cacheKey = withStatus ? `s\0${file}` : `h\0${file}`;
 	const cached = cache.get(cacheKey);
-	if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+	if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size)
 		return cached.info ? { ...cached.info } : undefined;
-	}
 	try {
-		const [content, suffix] = await storage.readTextSlices(
-			file,
-			SESSION_LIST_PREFIX_BYTES,
-			withStatus ? SESSION_LIST_SUFFIX_BYTES : 0,
-		);
-		const { size, mtime } = stat;
+		let content: string;
+		let suffix: string;
+		if (storage instanceof FileSessionStorage) {
+			let prefix = Buffer.alloc(0);
+			let tail = Buffer.alloc(0);
+			await withCoherentReadOnlyRange(
+				file,
+				(chunk, offset) => {
+					if (offset < SESSION_LIST_PREFIX_BYTES) {
+						const end = Math.min(chunk.byteLength, SESSION_LIST_PREFIX_BYTES - offset);
+						prefix = Buffer.concat([prefix, Buffer.from(chunk.subarray(0, end))]);
+					}
+					if (withStatus) {
+						tail = Buffer.concat([tail, Buffer.from(chunk)]);
+						if (tail.byteLength > SESSION_LIST_SUFFIX_BYTES)
+							tail = tail.subarray(tail.byteLength - SESSION_LIST_SUFFIX_BYTES);
+					}
+				},
+				{ maxBytes: 2 * 1024 * 1024 * 1024 },
+			);
+			content = prefix.toString("utf8");
+			suffix = tail.toString("utf8");
+		} else {
+			[content, suffix] = await storage.readTextSlices(
+				file,
+				SESSION_LIST_PREFIX_BYTES,
+				withStatus ? SESSION_LIST_SUFFIX_BYTES : 0,
+			);
+		}
 		const entries = parseJsonlLenient<Record<string, unknown>>(content);
 		const header = parseSessionListHeader(content, entries);
 		if (!header) {
-			// Cache the negative result too: an unparseable file stays unparseable
-			// until its stat identity changes.
 			cache.set(cacheKey, { mtimeMs: stat.mtimeMs, size: stat.size, info: undefined });
 			return undefined;
 		}
-
 		let parsedMessageCount = 0;
 		let firstMessage = "";
 		const allMessages: string[] = [];
 		let shortSummary: string | undefined;
-
 		for (let i = 1; i < entries.length; i++) {
 			const entry = entries[i] as { type?: string; message?: Message; shortSummary?: string };
-
-			if (entry.type === "compaction" && typeof entry.shortSummary === "string") {
-				shortSummary = entry.shortSummary;
-			}
-
+			if (entry.type === "compaction" && typeof entry.shortSummary === "string") shortSummary = entry.shortSummary;
 			if (entry.type === "message" && entry.message) {
 				parsedMessageCount++;
-
 				if (entry.message.role === "user" || entry.message.role === "assistant") {
 					const textContent = extractTextFromContent(entry.message.content);
-
 					if (textContent) {
 						allMessages.push(textContent);
-
-						if (!firstMessage && entry.message.role === "user") {
-							firstMessage = textContent;
-						}
+						if (!firstMessage && entry.message.role === "user") firstMessage = textContent;
 					}
 				}
 			}
 		}
-
 		firstMessage ||= extractFirstDisplayMessageFromPrefix(content) ?? "";
-		const messageCount = Math.max(parsedMessageCount, countMessageMarkers(content));
 		const info: SessionInfo = {
 			path: file,
 			id: header.id,
@@ -463,15 +469,13 @@ async function scanSessionFile(
 			title: header.title ?? shortSummary,
 			parentSessionPath: header.parentSession,
 			created: new Date(header.timestamp ?? ""),
-			modified: mtime,
-			messageCount,
-			size,
+			modified: stat.mtime,
+			messageCount: Math.max(parsedMessageCount, countMessageMarkers(content)),
+			size: stat.size,
 			firstMessage: firstMessage || "(no messages)",
 			allMessagesText: allMessages.length > 0 ? allMessages.join(" ") : firstMessage,
 			status: withStatus ? deriveSessionStatus(suffix) : undefined,
 		};
-		// The cache keeps its own shallow copy; hits also hand out copies, so
-		// callers can never mutate the shared cached object.
 		cache.set(cacheKey, { mtimeMs: stat.mtimeMs, size: stat.size, info: { ...info } });
 		return info;
 	} catch {
@@ -559,18 +563,37 @@ export async function recoverOrphanedBackups(sessionDir: string, storage: Sessio
 	}
 	for (const [primaryPath, { backup }] of candidates) {
 		if (storage.existsSync(primaryPath)) continue;
+		let primaryLease: SessionWriterLease | undefined;
+		let backupLease: SessionWriterLease | undefined;
 		try {
-			await storage.rename(backup, primaryPath);
+			// Both paths are writable JSONL identities: acquire their leases in
+			// canonical order so recovery cannot rename a live backup inode.
+			const ordered = [
+				{ path: primaryPath, canonicalPath: canonicalSessionIdentity(primaryPath).canonicalPath },
+				{ path: backup, canonicalPath: canonicalSessionIdentity(backup).canonicalPath },
+			].sort((a, b) => (a.canonicalPath < b.canonicalPath ? -1 : a.canonicalPath > b.canonicalPath ? 1 : 0));
+			for (const target of ordered) {
+				const acquired = SessionWriterLease.acquire(target.path);
+				if (target.path === primaryPath) primaryLease = acquired;
+				else backupLease = acquired;
+			}
+			if (storage.existsSync(primaryPath) || !storage.existsSync(backup)) continue;
+			await storage.rename(backupLease!.canonicalPath, primaryLease!.canonicalPath);
 			logger.warn("Recovered orphaned session backup", {
-				sessionFile: primaryPath,
-				backupPath: backup,
+				sessionFile: primaryLease!.canonicalPath,
+				backupPath: backupLease!.canonicalPath,
 			});
 		} catch (err) {
-			logger.warn("Failed to recover orphaned session backup", {
-				sessionFile: primaryPath,
-				backupPath: backup,
-				error: toError(err).message,
-			});
+			if (!isSessionInUseError(err)) {
+				logger.warn("Failed to recover orphaned session backup", {
+					sessionFile: primaryPath,
+					backupPath: backup,
+					error: toError(err).message,
+				});
+			}
+		} finally {
+			backupLease?.release();
+			primaryLease?.release();
 		}
 	}
 }
@@ -634,9 +657,11 @@ export async function listAllSessions(storage: SessionStorage = new FileSessionS
 export async function findMostRecentSession(
 	sessionDir: string,
 	storage: SessionStorage = new FileSessionStorage(),
+	options?: { requireMessages?: boolean },
 ): Promise<string | null> {
 	const sessions = await scanSessionDir(sessionDir, storage, false);
-	return sessions[0]?.path ?? null;
+	const candidate = options?.requireMessages ? sessions.find(session => session.messageCount > 0) : sessions[0];
+	return candidate?.path ?? null;
 }
 
 /** Get recent sessions for display in the welcome screen. */

@@ -390,30 +390,28 @@ describe("AgentTranscriptViewer", () => {
 			messageLine("base", "BASEMARK"),
 		].join("\n")}\n`;
 		fs.writeFileSync(file, baseline);
-		// Stale stat plus a readFileSync that appends a fresh entry in between
-		// reproduces the race the reviewer called out: the rebuild sees the
-		// appended bytes, the tail cursor must record `data.byteLength` (not the
-		// pre-race `stat.size`) so the next poll doesn't replay them.
-		const baselineStat = fs.statSync(file);
-		const realStatSync = fs.statSync.bind(fs);
-		const realReadFileSync = fs.readFileSync.bind(fs);
+		// Append after the coherent reader captures its fixed size but before its
+		// first read. The initial snapshot excludes the growth; the next poll must
+		// append it exactly once.
+		const realReadSync = fs.readSync.bind(fs);
 		let raceArmed = true;
-		const statSpy = vi.spyOn(fs, "statSync").mockImplementation(((p: fs.PathLike, opts?: fs.StatOptions) => {
-			if (raceArmed && String(p) === file && !opts) return baselineStat as fs.Stats;
-			return realStatSync(p as string, opts as fs.StatSyncOptions);
-		}) as typeof fs.statSync);
-		const readSpy = vi.spyOn(fs, "readFileSync").mockImplementation(((p: fs.PathOrFileDescriptor, opts?: unknown) => {
-			if (raceArmed && String(p) === file) {
+		const readSpy = vi.spyOn(fs, "readSync").mockImplementation(((
+			fd: number,
+			buffer: NodeJS.ArrayBufferView,
+			offset: number,
+			length: number,
+			position: number | null,
+		) => {
+			if (raceArmed) {
 				fs.appendFileSync(file, `${messageLine("race", "RACEMARK")}\n`);
 				raceArmed = false;
 			}
-			return realReadFileSync(p as fs.PathOrFileDescriptor, opts as Parameters<typeof fs.readFileSync>[1]);
-		}) as typeof fs.readFileSync);
+			return realReadSync(fd, buffer, offset, length, position);
+		}) as typeof fs.readSync);
 
 		const viewer = makeViewer(file);
 		try {
 			viewer.render(80);
-			statSpy.mockRestore();
 			readSpy.mockRestore();
 
 			fs.appendFileSync(file, `${messageLine("tail", "TAILMARK")}\n`);

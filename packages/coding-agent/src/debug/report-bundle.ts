@@ -7,9 +7,49 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { WorkProfile } from "@oh-my-pi/pi-natives";
 import { APP_NAME, getLogPath, getLogsDir, getReportsDir, isEnoent } from "@oh-my-pi/pi-utils";
+import { withCoherentReadOnlyRange } from "../session/session-loader";
 import { writeArchive } from "../utils/zip";
 import type { CpuProfile, HeapSnapshot } from "./profiler";
 import { collectSystemInfo, sanitizeEnv } from "./system-info";
+
+/** Caps for report journal content kept in the archive map. */
+const MAX_REPORT_JSONL_BYTES = 16 * 1024 * 1024;
+const MAX_REPORT_JSONL_TOTAL_BYTES = 64 * 1024 * 1024;
+
+interface ReportJsonlBudget {
+	totalBytes: number;
+}
+
+async function addJsonlToArchive(
+	data: Record<string, string>,
+	files: string[],
+	filePath: string,
+	archivePath: string,
+	budget: ReportJsonlBudget,
+): Promise<void> {
+	try {
+		const chunks: Uint8Array[] = [];
+		let bytes = 0;
+		await withCoherentReadOnlyRange(
+			filePath,
+			chunk => {
+				bytes += chunk.byteLength;
+				chunks.push(chunk.slice());
+			},
+			{ maxBytes: MAX_REPORT_JSONL_BYTES },
+		);
+		if (budget.totalBytes + bytes > MAX_REPORT_JSONL_TOTAL_BYTES) return;
+		const content = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks));
+		const lastNewline = content.lastIndexOf("\n");
+		if (lastNewline < 0) return;
+		const complete = content.slice(0, lastNewline + 1);
+		budget.totalBytes += Buffer.byteLength(complete);
+		data[archivePath] = complete;
+		files.push(archivePath);
+	} catch {
+		// Skip journals that disappear, change during the read, or exceed the cap.
+	}
+}
 
 /** Maximum number of log lines to load into memory at once. */
 const MAX_LOG_LINES = 5000;
@@ -89,6 +129,7 @@ export async function createReportBundle(options: ReportBundleOptions): Promise<
 
 	const data: Record<string, string> = {};
 	const files: string[] = [];
+	const jsonlBudget: ReportJsonlBudget = { totalBytes: 0 };
 
 	// Collect system info
 	const systemInfo = await collectSystemInfo();
@@ -123,21 +164,19 @@ export async function createReportBundle(options: ReportBundleOptions): Promise<
 	// Session file
 	if (options.sessionFile) {
 		try {
-			const sessionContent = await Bun.file(options.sessionFile).text();
-			data["session.jsonl"] = sessionContent;
-			files.push("session.jsonl");
+			await addJsonlToArchive(data, files, options.sessionFile, "session.jsonl", jsonlBudget);
 		} catch {
 			// Session file might not exist yet
 		}
 
 		// Artifacts directory (same path without .jsonl)
 		const artifactsDir = options.sessionFile.slice(0, -6);
-		await addDirectoryToArchive(data, files, artifactsDir, "artifacts");
+		await addDirectoryToArchive(data, files, artifactsDir, "artifacts", jsonlBudget);
 
 		// Look for subagent sessions in the same directory
 		const sessionDir = path.dirname(options.sessionFile);
 		const sessionBasename = path.basename(options.sessionFile, ".jsonl");
-		await addSubagentSessions(data, files, sessionDir, sessionBasename);
+		await addSubagentSessions(data, files, sessionDir, sessionBasename, jsonlBudget);
 	}
 
 	// CPU profile
@@ -178,6 +217,7 @@ async function addDirectoryToArchive(
 	files: string[],
 	dirPath: string,
 	archivePrefix: string,
+	jsonlBudget: ReportJsonlBudget,
 ): Promise<void> {
 	try {
 		const entries = await fs.readdir(dirPath, { withFileTypes: true });
@@ -185,6 +225,10 @@ async function addDirectoryToArchive(
 			if (!entry.isFile()) continue;
 			const filePath = path.join(dirPath, entry.name);
 			const archivePath = `${archivePrefix}/${entry.name}`;
+			if (filePath.endsWith(".jsonl")) {
+				await addJsonlToArchive(data, files, filePath, archivePath, jsonlBudget);
+				continue;
+			}
 			try {
 				const content = await Bun.file(filePath).text();
 				data[archivePath] = content;
@@ -204,6 +248,7 @@ async function addSubagentSessions(
 	files: string[],
 	sessionDir: string,
 	parentBasename: string,
+	jsonlBudget: ReportJsonlBudget,
 ): Promise<void> {
 	// Subagent sessions are named with task IDs in the same directory
 	// They follow the pattern: {timestamp}_{sessionId}.jsonl
@@ -221,13 +266,11 @@ async function addSubagentSessions(
 			const filePath = path.join(sessionDir, filename);
 			const archivePath = `subagents/${filename}`;
 			try {
-				const content = await Bun.file(filePath).text();
-				data[archivePath] = content;
-				files.push(archivePath);
+				await addJsonlToArchive(data, files, filePath, archivePath, jsonlBudget);
 
 				// Also add artifacts for this subagent session
 				const artifactsDir = filePath.slice(0, -6);
-				await addDirectoryToArchive(data, files, artifactsDir, `subagents/${filename.slice(0, -6)}`);
+				await addDirectoryToArchive(data, files, artifactsDir, `subagents/${filename.slice(0, -6)}`, jsonlBudget);
 			} catch {
 				// Skip files we can't read
 			}

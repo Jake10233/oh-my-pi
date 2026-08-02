@@ -18,6 +18,7 @@ import { obfuscateProviderContext, type SecretObfuscator } from "../secrets/obfu
 import type { HandoffResult, SessionHandoffOptions } from "./agent-session-types";
 import type { BashSessionTransition } from "./bash-runner";
 import type { SessionContext } from "./session-context";
+import { SessionBusyError } from "./session-errors";
 import type { SessionManager } from "./session-manager";
 
 function createHandoffContext(document: string): string {
@@ -44,6 +45,7 @@ export interface SessionHandoffHost {
 	sessionFile(): string | undefined;
 	baseSystemPrompt(): string[];
 	assertVibeSessionTransitionAllowed(action: string): void;
+	beginJournalTransition(): { commit: () => boolean; release: () => void } | undefined;
 	setSkipPostTurnMaintenance(timestamp: number | undefined): void;
 	obfuscateTextForProvider(text: string | undefined): string | undefined;
 	deobfuscateFromProvider(text: string): string;
@@ -69,6 +71,7 @@ export interface SessionHandoffHost {
 	reattachAdvisorRecorderFeeds(): void;
 	clearAdvisorCost(): void;
 	syncTodoPhasesFromBranch(): void;
+	notifySessionPeerIdentityChanged?(): void;
 }
 
 /** Generates handoff documents and owns the handoff session transition. */
@@ -126,6 +129,7 @@ export class SessionHandoff {
 				onSourceAbort();
 			}
 		}
+		let journalTransition: { commit: () => boolean; release: () => void } | undefined;
 
 		let advisorRecordersDetached = false;
 		let sessionTransitioned = false;
@@ -213,8 +217,9 @@ export class SessionHandoff {
 			if (!handoffText) {
 				return undefined;
 			}
-
 			// Start a new session
+			journalTransition = this.#host.beginJournalTransition();
+			if (!journalTransition) throw new SessionBusyError("handoff to a new session");
 			const previousSessionFile = this.#host.sessionFile();
 			if (this.#host.extensionRunner?.hasHandlers("session_before_switch")) {
 				const result = (await this.#host.extensionRunner.emit({
@@ -240,6 +245,9 @@ export class SessionHandoff {
 					previousSessionFile ? { parentSession: previousSessionFile } : undefined,
 				);
 				this.#host.markBashSessionTransition(bashTransition);
+				journalTransition.commit();
+				this.#host.clearAdvisorCost();
+				sessionTransitioned = true;
 				// The handoff opens a fresh conversation, so the spend of the one it
 				// summarizes stays with it. Clearing here, at the commit point, keeps the
 				// status line honest even if a later step throws.
@@ -270,10 +278,14 @@ export class SessionHandoff {
 			this.#host.clearPendingNextTurnMessages();
 			this.#host.resetTodoCycle();
 
-			// Inject the handoff document as a custom message
+			// Publish the header and handoff entry as one durable journal rewrite. A
+			// replacement session starts with no on-disk file, and append-only
+			// persistence can otherwise materialize just the custom entry when the
+			// manager's prior file-current flag was inherited across the transition.
 			const handoffContent = createHandoffContext(handoffText);
-			this.#host.sessionManager.appendCustomMessageEntry("handoff", handoffContent, true, undefined, "agent");
-			await this.#host.sessionManager.ensureOnDisk();
+			await this.#host.sessionManager.appendEntriesAtomically(() => {
+				this.#host.sessionManager.appendCustomMessageEntry("handoff", handoffContent, true, undefined, "agent");
+			});
 			let savedPath: string | undefined;
 			if (options?.autoTriggered && this.#host.settings.get("compaction.handoffSaveToDisk")) {
 				const artifactsDir = this.#host.sessionManager.getArtifactsDir();
@@ -307,6 +319,7 @@ export class SessionHandoff {
 				});
 			}
 
+			this.#host.notifySessionPeerIdentityChanged?.();
 			return { document: handoffText, savedPath };
 		} catch (error) {
 			if (handoffSignal.aborted || (error instanceof Error && error.name === "AbortError")) {
@@ -318,6 +331,7 @@ export class SessionHandoff {
 				if (sessionTransitioned) this.#host.resetAdvisorSessionState();
 				else this.#host.reattachAdvisorRecorderFeeds();
 			}
+			journalTransition?.release();
 			sourceSignal?.removeEventListener("abort", onSourceAbort);
 			this.#handoffAbortController = undefined;
 		}

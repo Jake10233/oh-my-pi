@@ -30,6 +30,8 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
 import type { InteractiveModeContext, InteractiveSelectorDialogOptions } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { SessionPeerUiBroker } from "@oh-my-pi/pi-coding-agent/session/session-peer-ui";
+import { attachCollabCore } from "./helpers/core-fake";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
 
 // In-memory transport: shared FakeWebSocket + InMemoryRelay harness (see
@@ -443,7 +445,18 @@ describe("collab TUI guest ui-request handling (#4049)", () => {
 
 /** Minimal InteractiveModeContext double: only the members CollabHost touches. */
 function makeHostContext(): InteractiveModeContext {
-	return {
+	const session = {
+		isStreaming: false,
+		queuedMessageCount: 0,
+		sessionName: "proto test",
+		model: undefined,
+		thinkingLevel: undefined,
+		subscribe: () => () => {},
+		emitNotice: () => {},
+		promptCustomMessage: () => Promise.resolve(),
+		abort: () => Promise.resolve(),
+	};
+	const ctx = {
 		settings: { get: () => "" },
 		sessionManager: {
 			getSessionId: () => "sess-proto",
@@ -452,19 +465,9 @@ function makeHostContext(): InteractiveModeContext {
 				header: { type: "session", id: "sess-proto", timestamp: new Date().toISOString(), cwd: "/tmp" },
 				entries: [],
 			}),
-			onEntryAppended: undefined,
+			subscribeEntryAppended: () => () => {},
 		},
-		session: {
-			isStreaming: false,
-			queuedMessageCount: 0,
-			sessionName: "proto test",
-			model: undefined,
-			thinkingLevel: undefined,
-			subscribe: () => () => {},
-			emitNotice: () => {},
-			promptCustomMessage: () => Promise.resolve(),
-			abort: () => Promise.resolve(),
-		},
+		session,
 		eventBus: undefined,
 		statusLine: {
 			setCollabStatus: () => {},
@@ -473,8 +476,17 @@ function makeHostContext(): InteractiveModeContext {
 		},
 		ui: { requestRender: () => {} },
 		showStatus: () => {},
+		sessionPeerUiBroker: new SessionPeerUiBroker({ originSessionId: "sess-proto", generation: 0 }),
 		collabHost: undefined,
 	} as unknown as InteractiveModeContext;
+	attachCollabCore(session as unknown as Record<string, unknown>, {
+		sessionId: "sess-proto",
+		sessionGeneration: 0,
+		header: { type: "session", id: "sess-proto", timestamp: new Date().toISOString(), cwd: "/tmp" },
+		history: { entries: [] },
+		state: { streaming: false, aborting: false, queuedMessageCount: 0 },
+	});
+	return ctx;
 }
 
 /** Raw wire-speaking guest with a configurable hello proto. */

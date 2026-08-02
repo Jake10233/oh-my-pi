@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { loadSessionReadOnly } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	additionalWorkspaceDirectories,
@@ -112,12 +113,13 @@ describe("SessionManager workspace directories", () => {
 
 		const file = session.getSessionFile();
 		expect(file).toBeDefined();
-		const reopened = await SessionManager.open(file!);
-		expect(reopened.getAdditionalDirectories()).toEqual([path.join(tempDir.path(), "sibling")]);
-		expect([reopened.getCwd(), ...reopened.getAdditionalDirectories()]).toEqual([
+		const snapshot = await loadSessionReadOnly(file!);
+		expect(snapshot.header.additionalDirectories).toEqual([path.join(tempDir.path(), "sibling")]);
+		expect([snapshot.header.cwd, ...(snapshot.header.additionalDirectories ?? [])]).toEqual([
 			tempDir.path(),
 			path.join(tempDir.path(), "sibling"),
 		]);
+		await session.close();
 	});
 
 	it("clears the header field when the last additional directory is removed", async () => {
@@ -176,11 +178,12 @@ describe("SessionManager workspace directories", () => {
 		// Once the session produces durable output, the header carries the roots.
 		session.appendMessage(makeAssistantMessage());
 		await session.flush();
-		const reopened = await SessionManager.open(session.getSessionFile()!);
-		expect(reopened.getAdditionalDirectories()).toEqual([
+		const snapshot = await loadSessionReadOnly(session.getSessionFile()!);
+		expect(snapshot.header.additionalDirectories).toEqual([
 			path.join(tempDir.path(), "extra"),
 			path.join(tempDir.path(), "extra2"),
 		]);
+		await session.close();
 	});
 
 	it("forkFrom preserves additionalDirectories from the source session", async () => {
@@ -189,8 +192,15 @@ describe("SessionManager workspace directories", () => {
 		await source.addWorkspaceDirectory(path.join(tempDir.path(), "extra"));
 		source.appendMessage(makeAssistantMessage());
 		await source.flush();
+		const sourceFile = source.getSessionFile();
+		if (!sourceFile) throw new Error("Expected persisted source session");
+		await source.close();
 
-		const forked = await SessionManager.forkFrom(source.getSessionFile()!, tempDir.path());
-		expect(forked.getAdditionalDirectories()).toEqual([path.join(tempDir.path(), "extra")]);
+		const forked = await SessionManager.forkFrom(sourceFile, tempDir.path());
+		try {
+			expect(forked.getAdditionalDirectories()).toEqual([path.join(tempDir.path(), "extra")]);
+		} finally {
+			await forked.close();
+		}
 	});
 });

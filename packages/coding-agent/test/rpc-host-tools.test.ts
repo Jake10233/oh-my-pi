@@ -128,7 +128,7 @@ function write(frame) {
 	process.stdout.write(JSON.stringify(frame) + "\\n");
 }
 
-write({ type: "ready" });
+write({ type: "ready", protocolVersion: 2, maxFrameBytes: 1024 * 1024, maxReassembledFrameBytes: 64 * 1024 * 1024 });
 
 process.stdin.on("data", chunk => {
 	buffer += chunk.toString("utf8");
@@ -147,13 +147,14 @@ function handle(frame) {
 			id: frame.id,
 			type: "response",
 			command: "set_host_tools",
+			intentId: frame.intentId,
 			success: true,
 			data: { toolNames: frame.tools.map(tool => tool.name) },
 		});
 		return;
 	}
 	if (frame.type === "prompt") {
-		write({ id: frame.id, type: "response", command: "prompt", success: true });
+		write({ id: frame.id, type: "response", command: "prompt", intentId: frame.intentId, success: true });
 		write({ type: "agent_start" });
 		write({
 			type: "host_tool_call",

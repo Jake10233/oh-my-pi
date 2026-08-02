@@ -37,6 +37,8 @@ import {
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 
+import { attachCollabCore } from "./helpers/core-fake";
+
 interface RelayData {
 	role: "host" | "guest";
 	peerId: number;
@@ -156,7 +158,7 @@ function makeHostContext(snapshot: OversizedSnapshot): HostHarness {
 			getSessionId: () => snapshot.header.id,
 			getCwd: () => snapshot.header.cwd,
 			snapshotForReplication: () => snapshot,
-			onEntryAppended: undefined,
+			subscribeEntryAppended: () => () => {},
 		},
 		session: {
 			isStreaming: false,
@@ -180,6 +182,12 @@ function makeHostContext(snapshot: OversizedSnapshot): HostHarness {
 		showStatus: (msg: string) => statusMessages.push(msg),
 		collabHost: undefined,
 	} as unknown as InteractiveModeContext;
+	attachCollabCore(ctx.session as unknown as Record<string, unknown>, {
+		sessionId: snapshot.header.id,
+		header: snapshot.header,
+		history: { entries: snapshot.entries },
+		state: { streaming: false, aborting: false, queuedMessageCount: 0 },
+	});
 	return { ctx, statusMessages };
 }
 

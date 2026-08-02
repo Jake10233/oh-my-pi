@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import {
 	encodeRpcFrame,
+	isRpcStartupErrorFrame,
 	MAX_RPC_FRAME_BYTES,
 	MAX_RPC_REASSEMBLED_BYTES,
 	RpcFrameDecoder,
@@ -8,7 +9,15 @@ import {
 } from "../src/modes/rpc/rpc-frame";
 
 function decode(frame: string): Record<string, unknown> {
-	return JSON.parse(frame) as Record<string, unknown>;
+	const lines = frame
+		.trimEnd()
+		.split("\n")
+		.map(line => JSON.parse(line));
+	if (lines.length === 1 && lines[0].type !== "rpc_chunk") return lines[0] as Record<string, unknown>;
+	const decoder = new RpcFrameDecoder();
+	let decoded: object | undefined;
+	for (const line of lines) decoded = decoder.push(line);
+	return decoded as Record<string, unknown>;
 }
 
 function oversizedMessageHistory(prefix: string) {
@@ -18,6 +27,40 @@ function oversizedMessageHistory(prefix: string) {
 		content: [{ type: "text", text: `${prefix}-${index}-${payload}` }],
 	}));
 }
+describe("RPC startup errors", () => {
+	const valid = {
+		type: "startup_error",
+		protocolVersion: 2,
+		error: {
+			code: "conversation_in_use",
+			message: "Conversation is in use",
+			sessionPath: "/tmp/session.jsonl",
+			ownerPid: 1234,
+		},
+	};
+
+	it("accepts the strict id-less conversation-in-use frame", () => {
+		expect(isRpcStartupErrorFrame(valid)).toBe(true);
+	});
+
+	it("rejects invalid startup versions, codes, ids, and fields", () => {
+		for (const candidate of [
+			{ ...valid, protocolVersion: 3 },
+			{ ...valid, id: "request-1" },
+			{ ...valid, error: { ...valid.error, code: "other" } },
+			{ ...valid, error: { ...valid.error, message: 1 } },
+			{ ...valid, error: { ...valid.error, sessionPath: 1 } },
+			{ ...valid, error: { ...valid.error, ownerPid: 0 } },
+			{ ...valid, error: { ...valid.error, ownerPid: 1.5 } },
+			{ ...valid, error: { ...valid.error, ownerPid: "1234" } },
+			{ ...valid, error: { ...valid.error, ownerPid: null } },
+			{ ...valid, error: { ...valid.error, sessionPath: "" } },
+			{ ...valid, error: { ...valid.error, message: "" } },
+		]) {
+			expect(isRpcStartupErrorFrame(candidate)).toBe(false);
+		}
+	});
+});
 
 describe("RPC frame encoding", () => {
 	it("preserves frames that already fit", () => {
@@ -194,7 +237,6 @@ describe("RPC frame encoding", () => {
 			data: { messages: [{ role: "assistant", content: "😀".repeat(400_000) }] },
 		};
 		const encoder = new RpcFrameEncoder();
-		encoder.setProtocolVersion(2);
 		const encoded = encoder.encode(frame);
 		const lines = encoded.trimEnd().split("\n");
 		const decoder = new RpcFrameDecoder();
@@ -221,7 +263,6 @@ describe("RPC frame encoding", () => {
 		expect(Buffer.byteLength(JSON.stringify(frame), "utf8")).toBe(MAX_RPC_FRAME_BYTES);
 
 		const encoder = new RpcFrameEncoder();
-		encoder.setProtocolVersion(2);
 		const decoder = new RpcFrameDecoder();
 		let decoded: object | undefined;
 		for (const line of encoder.encode(frame).trimEnd().split("\n")) decoded = decoder.push(JSON.parse(line));
@@ -231,7 +272,6 @@ describe("RPC frame encoding", () => {
 
 	it("preserves terminal message counts above the protocol v2 ceiling", () => {
 		const encoder = new RpcFrameEncoder();
-		encoder.setProtocolVersion(2);
 		const encoded = encoder.encode({
 			type: "agent_end",
 			messages: [{ role: "assistant", content: "x".repeat(MAX_RPC_REASSEMBLED_BYTES) }],
@@ -246,7 +286,6 @@ describe("RPC frame encoding", () => {
 
 	it("rejects protocol v2 logical frames above the advertised reassembly ceiling", () => {
 		const encoder = new RpcFrameEncoder();
-		encoder.setProtocolVersion(2);
 		const encoded = encoder.encode({
 			id: "request-too-large",
 			type: "response",

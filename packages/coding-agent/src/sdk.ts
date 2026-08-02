@@ -1309,326 +1309,23 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	// Initialize provider preferences from settings
 	applyProviderGlobalsFromSettings(settings);
 
-	const sessionManager =
-		options.sessionManager ??
-		logger.time("sessionManager", () =>
-			SessionManager.create(cwd, SessionManager.getDefaultSessionDir(cwd, agentDir)),
-		);
-	const configuredDirs = options.additionalDirectories
-		? options.additionalDirectories
-		: settings.get("workspace.additionalDirectories");
-	if (configuredDirs.length > 0) {
-		// Merge with any roots restored from the session header (resume/fork), not replace.
-		const existing = sessionManager.getAdditionalDirectories();
-		const merged = [...new Set([...existing, ...configuredDirs])];
-		await sessionManager.setAdditionalDirectories(merged);
-	}
-	const providerSessionId = options.providerSessionId ?? sessionManager.getSessionId();
-	const forkCacheShapeChanged =
-		options.model !== undefined ||
-		options.modelPattern !== undefined ||
-		options.thinkingLevel !== undefined ||
-		options.systemPrompt !== undefined ||
-		options.customSystemPrompt !== undefined ||
-		options.appendSystemPrompt !== undefined ||
-		options.toolNames !== undefined ||
-		options.customTools !== undefined;
-	const inheritedPromptCacheKey = forkCacheShapeChanged
-		? undefined
-		: sessionManager.getHeader()?.providerPromptCacheKey;
-	const providerPromptCacheKey = options.providerPromptCacheKey ?? inheritedPromptCacheKey;
-	const providerPromptCacheKeySource =
-		options.providerPromptCacheKey !== undefined
-			? (options.providerPromptCacheKeySource ?? "explicit")
-			: providerPromptCacheKey !== undefined
-				? "fork"
-				: undefined;
-	// Startup model *selection* only needs to know whether auth is configured for
-	// a candidate's provider — never the resolved key bytes. Use the synchronous,
-	// side-effect-free probe (`hasConfiguredAuth`): it refreshes no OAuth tokens,
-	// executes no `!command` keys, and issues no auth-broker requests. Resolving the
-	// real key here (`getApiKey`) blocks resume on those network paths — a slow or
-	// unreachable OAuth/broker endpoint stalls startup for the full ~10s refresh
-	// timeout per candidate (observed as a hang in `restoreSessionModel`). The real
-	// key is resolved lazily per request via ModelRegistry.resolver.
-	const hasModelAuth = (candidate: Model): boolean => modelRegistry.hasConfiguredAuth(candidate);
-
-	// Load and create secret obfuscator early so resumed session state and prompt warnings
-	// reflect actual loaded secrets, not just the setting toggle.
-	let obfuscator: SecretObfuscator | undefined;
-	if (settings.get("secrets.enabled")) {
-		const fileEntries = await logger.time("loadSecrets", loadSecrets, cwd, agentDir);
-		const envEntries = collectEnvSecrets();
-		const allEntries = [...envEntries, ...fileEntries];
-		const needsPlaceholderKey = secretEntriesNeedPlaceholderKey(allEntries);
-		const placeholderKey = needsPlaceholderKey
-			? await getSecretPlaceholderKey(agentDir)
-			: await getExistingSecretPlaceholderKey(agentDir);
-		if (allEntries.length > 0) {
-			// The persisted placeholder key — and creating its key file under the
-			// configured agentDir — is only needed for reversible obfuscate-mode
-			// placeholders, or for a default (no custom `replacement`) replace-mode
-			// regex whose key-derived idempotent fallback marker needs a stable key
-			// across restarts (see `secretEntryNeedsPlaceholderKey`). A replace-only
-			// secrets set with no such regex must not require the key; otherwise a
-			// headless run with an unwritable default config root fails startup for a
-			// feature it does not use.
-			obfuscator = new SecretObfuscator(allEntries, placeholderKey);
-		}
-		if (obfuscator?.hasSecrets() !== true && placeholderKey !== undefined) {
-			// No configured entry produced an active secret (e.g. only ignored short
-			// plain entries, or no entries at all), but a persisted key exists. Build a
-			// redaction-only obfuscator so a tool read of the key file does not ship the
-			// reusable HMAC key to the provider.
-			obfuscator = new SecretObfuscator(
-				[{ type: "plain", mode: "replace", content: placeholderKey }],
-				placeholderKey,
-			);
-		}
-	}
-	const secretsEnabled = obfuscator?.hasSecrets() === true;
-
-	// An abnormal process exit after a non-terminal message tail is durable
-	// evidence that the old process can no longer finish that turn. Preserve the
-	// partial transcript and append one terminal aborted assistant record before
-	// rebuilding runtime context. The helper is idempotent once that record exists.
-	let existingBranch = logger.time("getSessionBranch", () => sessionManager.getBranch());
-	const interruptedTurnAbort = createInterruptedTurnAbortMessage(existingBranch);
-	if (interruptedTurnAbort) {
-		sessionManager.appendMessage(interruptedTurnAbort);
-		existingBranch = logger.time("getRecoveredSessionBranch", () => sessionManager.getBranch());
-	}
-	let existingSession = logger.time("loadSessionContext", () =>
-		deobfuscateSessionContext(sessionManager.buildSessionContext(), obfuscator),
-	);
-	const hasExistingSession = existingBranch.length > 0;
-	const hasThinkingEntry = existingBranch.some(entry => entry.type === "thinking_level_change");
-	const hasServiceTierEntry = existingBranch.some(entry => entry.type === "service_tier_change");
-
-	const deferredModelPatterns = Array.isArray(options.modelPattern)
-		? options.modelPattern.map(pattern => pattern.trim()).filter(Boolean)
-		: options.modelPattern?.trim()
-			? [options.modelPattern.trim()]
-			: [];
-	const hasExplicitModel = options.model !== undefined || deferredModelPatterns.length > 0;
-	const modelMatchPreferences = getModelMatchPreferences(settings);
-	const allowedModels = await logger.time("resolveAllowedModels", () =>
-		resolveAllowedModels(modelRegistry, settings, modelMatchPreferences),
-	);
-	let defaultRoleSpec = logger.time("resolveDefaultModelRole", () =>
-		resolveModelRoleValue(settings.getModelRole("default"), allowedModels, {
-			settings,
-			matchPreferences: modelMatchPreferences,
-		}),
-	);
-	let model = options.model;
-	let modelFallbackMessage: string | undefined;
-	let initialRetryFallback: InitialRetryFallbackState | undefined;
-	// Identify session model strings to restore in fallback order. We do an
-	// initial pass here so model-dependent setup (thinking-level resolution,
-	// host preconnect) can use the restored model; extension-registered
-	// providers aren't visible yet, so we retry the preferred candidates once
-	// extensions register below.
-	const sessionModelStrings =
-		!hasExplicitModel && hasExistingSession
-			? getRestorableSessionModels(existingSession.models, sessionManager.getLastModelChangeRole())
-			: [];
-	let restoredSessionModelIndex = -1;
-	let restoredSessionThinkingLevel: ConfiguredThinkingLevel | undefined;
-	if (!hasExplicitModel && !model && sessionModelStrings.length > 0) {
-		logger.time("restoreSessionModel", () => {
-			let failedSessionModel: string | undefined;
-			for (let i = 0; i < sessionModelStrings.length; i++) {
-				const sessionModelStr = sessionModelStrings[i];
-				const parsedModel = parseModelString(sessionModelStr, {
-					allowMaxSuffix: true,
-					allowAutoAlias: true,
-					isLiteralModelId: (provider, id) => modelRegistry.find(provider, id) !== undefined,
-				});
-				if (!parsedModel) {
-					failedSessionModel ??= sessionModelStr;
-					continue;
-				}
-
-				const restoredModel = modelRegistry.find(parsedModel.provider, parsedModel.id);
-				if (restoredModel && hasModelAuth(restoredModel)) {
-					model = restoredModel;
-					restoredSessionModelIndex = i;
-					restoredSessionThinkingLevel = parsedModel.thinkingLevel;
-					break;
-				}
-				failedSessionModel ??= sessionModelStr;
-			}
-			if (failedSessionModel) {
-				modelFallbackMessage = `Could not restore model ${failedSessionModel}`;
-			}
-		});
-	}
-
-	// If still no model, try settings default.
-	// Skip settings fallback when an explicit model was requested.
-	if (!hasExplicitModel && !model && defaultRoleSpec.model) {
-		const settingsDefaultModel = defaultRoleSpec.model;
-		logger.time("resolveSettingsDefaultModel", () => {
-			// defaultRoleSpec.model already comes from modelRegistry.getAvailable(),
-			// so re-validating auth here just repeats the expensive lookup path.
-			model = settingsDefaultModel;
-		});
-	}
-
-	const taskDepth = options.taskDepth ?? 0;
-
-	// Resolves the session/agent thinking level using the same precedence we
-	// apply at startup: explicit option → persisted session entry → restored
-	// model selector suffix → default role's explicit selector → selected
-	// model's defaultLevel → global settings default. Run again after extension
-	// role reclaim so the final model's own defaults aren't masked by an earlier
-	// fallback model's.
-	const pickInitialThinkingLevel = (selectedModel: Model | undefined): ConfiguredThinkingLevel | undefined => {
-		let level = options.thinkingLevel;
-		if (level === undefined && hasExistingSession && hasThinkingEntry) {
-			level =
-				parseConfiguredThinkingLevel(existingSession.configuredThinkingLevel) ??
-				parseThinkingLevel(existingSession.thinkingLevel);
-		}
-		if (level === undefined && !hasThinkingEntry && restoredSessionThinkingLevel !== undefined) {
-			level = restoredSessionThinkingLevel;
-		}
-		if (level === undefined && !hasExplicitModel && !hasThinkingEntry && defaultRoleSpec.explicitThinkingLevel) {
-			level = defaultRoleSpec.thinkingLevel;
-		}
-		if (level === undefined && selectedModel?.thinking?.defaultLevel !== undefined) {
-			level = selectedModel.thinking.defaultLevel;
-		}
-		if (level === undefined) {
-			level = parseConfiguredThinkingLevel(settings.get("defaultThinkingLevel"));
-		}
-		return level;
-	};
-	let thinkingLevel = pickInitialThinkingLevel(model);
-	let autoThinking = thinkingLevel === AUTO_THINKING;
-	// Concrete level the agent/session start with. With `auto` this is the
-	// provisional level shown until the first per-turn classification resolves;
-	// `auto` itself stays a session-only concept handled by AgentSession.
-	let effectiveThinkingLevel: ThinkingLevel | undefined = concreteThinkingLevel(thinkingLevel);
-	if (model) {
-		const resolvedModel = model;
-		effectiveThinkingLevel = logger.time("resolveThinkingLevelForModel", () =>
-			autoThinking
-				? resolveProvisionalAutoLevel(resolvedModel)
-				: resolveThinkingLevelForModel(resolvedModel, effectiveThinkingLevel),
-		);
-		// Fire-and-forget TLS+H2 handshake to the model's host so it overlaps
-		// with the rest of session setup (extension/skill load, tool registry,
-		// system prompt build). Without this, the first `fetch(...)` pays the
-		// full handshake serially — 100–300 ms transcontinental for
-		// api.anthropic.com from a residential IP. Every mode benefits
-		// (interactive, print, rpc, acp).
-		preconnectModelHost(model.baseUrl);
-	}
-
-	let skills: Skill[];
-	let skillWarnings: SkillWarning[];
-	if (options.skills !== undefined) {
-		skills = options.skills;
-		skillWarnings = [];
-	} else {
-		const discovered = await (discoveredSkillsPromise ?? Promise.resolve({ skills: [], warnings: [] }));
-		skills = discovered.skills;
-		skillWarnings = discovered.warnings;
-	}
-
-	// Discover rules and bucket them in one pass to avoid repeated scans over large rule sets.
-	const { ttsrManager, rulebookRules, alwaysApplyRules, allRules } = await logger.time(
-		"discoverTtsrRules",
-		async () => {
-			const { TtsrManager } = await import("./export/ttsr");
-			const ttsrSettings = settings.getGroup("ttsr");
-			const ttsrManager = new TtsrManager(ttsrSettings);
-			const rulesResult =
-				options.rules !== undefined
-					? { items: options.rules, warnings: undefined }
-					: await loadCapability<Rule>(ruleCapability.id, { cwd });
-			const { rulebookRules, alwaysApplyRules } = bucketRules(rulesResult.items, ttsrManager, {
-				builtinRules: ttsrSettings.builtinRules,
-				disabledRules: ttsrSettings.disabledRules,
-			});
-			if (existingSession.injectedTtsrRules.length > 0) {
-				ttsrManager.restoreInjected(existingSession.injectedTtsrRules);
-			}
-			return { ttsrManager, rulebookRules, alwaysApplyRules, allRules: rulesResult.items };
-		},
-	);
-
-	// Resolve contextFiles up-front (it's needed before tool creation). The
-	// workspace tree scan is slow on large repos and we MUST NOT block startup on
-	// it. On timeout we forward `undefined` to ToolSession; buildSystemPromptInternal
-	// will re-race the same promise through its own withDeadline path. Background
-	// work continues so caches still warm.
-	const raceWithDeadline = async <T>(name: string, work: Promise<T>): Promise<T | undefined> => {
-		let timedOut = false;
-		const result = await Promise.race([
-			work,
-			Bun.sleep(STARTUP_SCAN_DEADLINE_MS).then(() => {
-				timedOut = true;
-				return undefined;
-			}),
-		]);
-		if (timedOut) {
-			logger.warn("Startup scan exceeded deadline; deferring to system prompt fallback", {
-				name,
-				timeoutMs: STARTUP_SCAN_DEADLINE_MS,
-				cwd,
-			});
-		}
-		return result;
-	};
-	const [contextFiles, resolvedWorkspaceTree, watchdogFiles, activeRepoContext, discoveredAdvisors] =
-		await Promise.all([
-			contextFilesPromise,
-			raceWithDeadline("buildWorkspaceTree", workspaceTreePromise),
-			watchdogFilesPromise,
-			activeRepoContextPromise,
-			advisorConfigsPromise,
-		]);
-
+	// Construction ownership boundary: until AgentSession is instantiated and
+	// hasSession is set, this factory owns any supplied/created manager and the
+	// catch below closes it on every rejection. After that point AgentSession's
+	// dispose path owns the manager; callers must not close it again.
+	let sessionManager!: SessionManager;
+	const ownsSessionManager = true;
 	let agent: Agent;
 	let session!: AgentSession;
 	let hasSession = false;
+	let asyncJobManager: AsyncJobManager | undefined;
 	let hasRegistered = false;
-	const restrictToolNames = options.restrictToolNames === true;
-	const enableLsp = options.enableLsp ?? !restrictToolNames;
-	const lspReadOnly = options.lspReadOnly ?? restrictToolNames;
-	const asyncMaxJobs = Math.min(100, Math.max(1, settings.get("async.maxJobs") ?? 100));
-	// Only the first top-level session in a process owns an AsyncJobManager.
-	// Subagents inherit the parent's manager via `AsyncJobManager.instance()`
-	// (set below), and any additional top-level session spun up in-process
-	// (e.g. the agent-creation architect in `agent-dashboard.ts`) must share
-	// the live singleton — otherwise its dispose path would clobber the
-	// owning session's manager and break the `task`/`bash` async paths
-	// (issue #1923). The `instance()` guard means later sessions also skip
-	// constructing an orphaned manager that nothing would ever route to.
-	// Delivery is owner-routed: every AgentSession registers its own sink
-	// (see session/async-job-delivery.ts), so the manager takes no default
-	// onJobComplete here.
-	const asyncJobManager =
-		!options.parentTaskPrefix && !AsyncJobManager.instance()
-			? new AsyncJobManager({ maxRunningJobs: asyncMaxJobs })
-			: undefined;
-
-	const scopedAsyncJobManager = asyncJobManager ?? (options.parentTaskPrefix ? AsyncJobManager.instance() : undefined);
-
 	const agentRegistry = options.agentRegistry ?? AgentRegistry.global();
 	const resolvedAgentId = options.agentId ?? options.parentTaskPrefix ?? MAIN_AGENT_ID;
 	const resolvedAgentDisplayName =
 		options.agentDisplayName ?? ((options.taskDepth ?? 0) > 0 || options.parentTaskPrefix ? "sub" : "main");
 	const agentKind = (options.taskDepth ?? 0) > 0 || options.parentTaskPrefix ? ("sub" as const) : ("main" as const);
 	let registeredAgentRef: AgentRef | undefined;
-	/**
-	 * Forget the agent ref on teardown — unless the agent is being parked (or is
-	 * already parked). Parking disposes the session but keeps the ref addressable
-	 * (history://, revive); only process teardown / explicit kill unregisters.
-	 */
 	const unregisterUnlessParked = (): void => {
 		const ref = registeredAgentRef;
 		if (!ref || agentRegistry.get(resolvedAgentId) !== ref) return;
@@ -1637,8 +1334,317 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		agentRegistry.unregister(resolvedAgentId, ref);
 	};
 	const evalKernelOwnerId = `agent-session:${Snowflake.next()}`;
-
 	try {
+		sessionManager =
+			options.sessionManager ??
+			logger.time("sessionManager", () =>
+				SessionManager.create(cwd, SessionManager.getDefaultSessionDir(cwd, agentDir)),
+			);
+		const configuredDirs = options.additionalDirectories
+			? options.additionalDirectories
+			: settings.get("workspace.additionalDirectories");
+		if (configuredDirs.length > 0) {
+			// Merge with any roots restored from the session header (resume/fork), not replace.
+			const existing = sessionManager.getAdditionalDirectories();
+			const merged = [...new Set([...existing, ...configuredDirs])];
+			await sessionManager.setAdditionalDirectories(merged);
+		}
+		const providerSessionId = options.providerSessionId ?? sessionManager.getSessionId();
+		const forkCacheShapeChanged =
+			options.model !== undefined ||
+			options.modelPattern !== undefined ||
+			options.thinkingLevel !== undefined ||
+			options.systemPrompt !== undefined ||
+			options.customSystemPrompt !== undefined ||
+			options.appendSystemPrompt !== undefined ||
+			options.toolNames !== undefined ||
+			options.customTools !== undefined;
+		const inheritedPromptCacheKey = forkCacheShapeChanged
+			? undefined
+			: sessionManager.getHeader()?.providerPromptCacheKey;
+		const providerPromptCacheKey = options.providerPromptCacheKey ?? inheritedPromptCacheKey;
+		const providerPromptCacheKeySource =
+			options.providerPromptCacheKey !== undefined
+				? (options.providerPromptCacheKeySource ?? "explicit")
+				: providerPromptCacheKey !== undefined
+					? "fork"
+					: undefined;
+		// Startup model *selection* only needs to know whether auth is configured for
+		// a candidate's provider — never the resolved key bytes. Use the synchronous,
+		// side-effect-free probe (`hasConfiguredAuth`): it refreshes no OAuth tokens,
+		// executes no `!command` keys, and issues no auth-broker requests. Resolving the
+		// real key here (`getApiKey`) blocks resume on those network paths — a slow or
+		// unreachable OAuth/broker endpoint stalls startup for the full ~10s refresh
+		// timeout per candidate (observed as a hang in `restoreSessionModel`). The real
+		// key is resolved lazily per request via ModelRegistry.resolver.
+		const hasModelAuth = (candidate: Model): boolean => modelRegistry.hasConfiguredAuth(candidate);
+
+		// Load and create secret obfuscator early so resumed session state and prompt warnings
+		// reflect actual loaded secrets, not just the setting toggle.
+		let obfuscator: SecretObfuscator | undefined;
+		if (settings.get("secrets.enabled")) {
+			const fileEntries = await logger.time("loadSecrets", loadSecrets, cwd, agentDir);
+			const envEntries = collectEnvSecrets();
+			const allEntries = [...envEntries, ...fileEntries];
+			const needsPlaceholderKey = secretEntriesNeedPlaceholderKey(allEntries);
+			const placeholderKey = needsPlaceholderKey
+				? await getSecretPlaceholderKey(agentDir)
+				: await getExistingSecretPlaceholderKey(agentDir);
+			if (allEntries.length > 0) {
+				// The persisted placeholder key — and creating its key file under the
+				// configured agentDir — is only needed for reversible obfuscate-mode
+				// placeholders, or for a default (no custom `replacement`) replace-mode
+				// regex whose key-derived idempotent fallback marker needs a stable key
+				// across restarts (see `secretEntryNeedsPlaceholderKey`). A replace-only
+				// secrets set with no such regex must not require the key; otherwise a
+				// headless run with an unwritable default config root fails startup for a
+				// feature it does not use.
+				obfuscator = new SecretObfuscator(allEntries, placeholderKey);
+			}
+			if (obfuscator?.hasSecrets() !== true && placeholderKey !== undefined) {
+				// No configured entry produced an active secret (e.g. only ignored short
+				// plain entries, or no entries at all), but a persisted key exists. Build a
+				// redaction-only obfuscator so a tool read of the key file does not ship the
+				// reusable HMAC key to the provider.
+				obfuscator = new SecretObfuscator(
+					[{ type: "plain", mode: "replace", content: placeholderKey }],
+					placeholderKey,
+				);
+			}
+		}
+		const secretsEnabled = obfuscator?.hasSecrets() === true;
+
+		// An abnormal process exit after a non-terminal message tail is durable
+		// evidence that the old process can no longer finish that turn. Preserve the
+		// partial transcript and append one terminal aborted assistant record before
+		// rebuilding runtime context. The helper is idempotent once that record exists.
+		let existingBranch = logger.time("getSessionBranch", () => sessionManager.getBranch());
+		const interruptedTurnAbort = createInterruptedTurnAbortMessage(existingBranch);
+		if (interruptedTurnAbort) {
+			sessionManager.appendMessage(interruptedTurnAbort);
+			existingBranch = logger.time("getRecoveredSessionBranch", () => sessionManager.getBranch());
+		}
+		let existingSession = logger.time("loadSessionContext", () =>
+			deobfuscateSessionContext(sessionManager.buildSessionContext(), obfuscator),
+		);
+		const hasExistingSession = existingBranch.length > 0;
+		const hasThinkingEntry = existingBranch.some(entry => entry.type === "thinking_level_change");
+		const hasServiceTierEntry = existingBranch.some(entry => entry.type === "service_tier_change");
+
+		const deferredModelPatterns = Array.isArray(options.modelPattern)
+			? options.modelPattern.map(pattern => pattern.trim()).filter(Boolean)
+			: options.modelPattern?.trim()
+				? [options.modelPattern.trim()]
+				: [];
+		const hasExplicitModel = options.model !== undefined || deferredModelPatterns.length > 0;
+		const modelMatchPreferences = getModelMatchPreferences(settings);
+		const allowedModels = await logger.time("resolveAllowedModels", () =>
+			resolveAllowedModels(modelRegistry, settings, modelMatchPreferences),
+		);
+		let defaultRoleSpec = logger.time("resolveDefaultModelRole", () =>
+			resolveModelRoleValue(settings.getModelRole("default"), allowedModels, {
+				settings,
+				matchPreferences: modelMatchPreferences,
+			}),
+		);
+		let model = options.model;
+		let modelFallbackMessage: string | undefined;
+		let initialRetryFallback: InitialRetryFallbackState | undefined;
+		// Identify session model strings to restore in fallback order. We do an
+		// initial pass here so model-dependent setup (thinking-level resolution,
+		// host preconnect) can use the restored model; extension-registered
+		// providers aren't visible yet, so we retry the preferred candidates once
+		// extensions register below.
+		const sessionModelStrings =
+			!hasExplicitModel && hasExistingSession
+				? getRestorableSessionModels(existingSession.models, sessionManager.getLastModelChangeRole())
+				: [];
+		let restoredSessionModelIndex = -1;
+		let restoredSessionThinkingLevel: ConfiguredThinkingLevel | undefined;
+		if (!hasExplicitModel && !model && sessionModelStrings.length > 0) {
+			logger.time("restoreSessionModel", () => {
+				let failedSessionModel: string | undefined;
+				for (let i = 0; i < sessionModelStrings.length; i++) {
+					const sessionModelStr = sessionModelStrings[i];
+					const parsedModel = parseModelString(sessionModelStr, {
+						allowMaxSuffix: true,
+						allowAutoAlias: true,
+						isLiteralModelId: (provider, id) => modelRegistry.find(provider, id) !== undefined,
+					});
+					if (!parsedModel) {
+						failedSessionModel ??= sessionModelStr;
+						continue;
+					}
+
+					const restoredModel = modelRegistry.find(parsedModel.provider, parsedModel.id);
+					if (restoredModel && hasModelAuth(restoredModel)) {
+						model = restoredModel;
+						restoredSessionModelIndex = i;
+						restoredSessionThinkingLevel = parsedModel.thinkingLevel;
+						break;
+					}
+					failedSessionModel ??= sessionModelStr;
+				}
+				if (failedSessionModel) {
+					modelFallbackMessage = `Could not restore model ${failedSessionModel}`;
+				}
+			});
+		}
+
+		// If still no model, try settings default.
+		// Skip settings fallback when an explicit model was requested.
+		if (!hasExplicitModel && !model && defaultRoleSpec.model) {
+			const settingsDefaultModel = defaultRoleSpec.model;
+			logger.time("resolveSettingsDefaultModel", () => {
+				// defaultRoleSpec.model already comes from modelRegistry.getAvailable(),
+				// so re-validating auth here just repeats the expensive lookup path.
+				model = settingsDefaultModel;
+			});
+		}
+
+		const taskDepth = options.taskDepth ?? 0;
+
+		// Resolves the session/agent thinking level using the same precedence we
+		// apply at startup: explicit option → persisted session entry → restored
+		// model selector suffix → default role's explicit selector → selected
+		// model's defaultLevel → global settings default. Run again after extension
+		// role reclaim so the final model's own defaults aren't masked by an earlier
+		// fallback model's.
+		const pickInitialThinkingLevel = (selectedModel: Model | undefined): ConfiguredThinkingLevel | undefined => {
+			let level = options.thinkingLevel;
+			if (level === undefined && hasExistingSession && hasThinkingEntry) {
+				level =
+					parseConfiguredThinkingLevel(existingSession.configuredThinkingLevel) ??
+					parseThinkingLevel(existingSession.thinkingLevel);
+			}
+			if (level === undefined && !hasThinkingEntry && restoredSessionThinkingLevel !== undefined) {
+				level = restoredSessionThinkingLevel;
+			}
+			if (level === undefined && !hasExplicitModel && !hasThinkingEntry && defaultRoleSpec.explicitThinkingLevel) {
+				level = defaultRoleSpec.thinkingLevel;
+			}
+			if (level === undefined && selectedModel?.thinking?.defaultLevel !== undefined) {
+				level = selectedModel.thinking.defaultLevel;
+			}
+			if (level === undefined) {
+				level = parseConfiguredThinkingLevel(settings.get("defaultThinkingLevel"));
+			}
+			return level;
+		};
+		let thinkingLevel = pickInitialThinkingLevel(model);
+		let autoThinking = thinkingLevel === AUTO_THINKING;
+		// Concrete level the agent/session start with. With `auto` this is the
+		// provisional level shown until the first per-turn classification resolves;
+		// `auto` itself stays a session-only concept handled by AgentSession.
+		let effectiveThinkingLevel: ThinkingLevel | undefined = concreteThinkingLevel(thinkingLevel);
+		if (model) {
+			const resolvedModel = model;
+			effectiveThinkingLevel = logger.time("resolveThinkingLevelForModel", () =>
+				autoThinking
+					? resolveProvisionalAutoLevel(resolvedModel)
+					: resolveThinkingLevelForModel(resolvedModel, effectiveThinkingLevel),
+			);
+			// Fire-and-forget TLS+H2 handshake to the model's host so it overlaps
+			// with the rest of session setup (extension/skill load, tool registry,
+			// system prompt build). Without this, the first `fetch(...)` pays the
+			// full handshake serially — 100–300 ms transcontinental for
+			// api.anthropic.com from a residential IP. Every mode benefits
+			// (interactive, print, rpc, acp).
+			preconnectModelHost(model.baseUrl);
+		}
+
+		let skills: Skill[];
+		let skillWarnings: SkillWarning[];
+		if (options.skills !== undefined) {
+			skills = options.skills;
+			skillWarnings = [];
+		} else {
+			const discovered = await (discoveredSkillsPromise ?? Promise.resolve({ skills: [], warnings: [] }));
+			skills = discovered.skills;
+			skillWarnings = discovered.warnings;
+		}
+
+		// Discover rules and bucket them in one pass to avoid repeated scans over large rule sets.
+		const { ttsrManager, rulebookRules, alwaysApplyRules, allRules } = await logger.time(
+			"discoverTtsrRules",
+			async () => {
+				const { TtsrManager } = await import("./export/ttsr");
+				const ttsrSettings = settings.getGroup("ttsr");
+				const ttsrManager = new TtsrManager(ttsrSettings);
+				const rulesResult =
+					options.rules !== undefined
+						? { items: options.rules, warnings: undefined }
+						: await loadCapability<Rule>(ruleCapability.id, { cwd });
+				const { rulebookRules, alwaysApplyRules } = bucketRules(rulesResult.items, ttsrManager, {
+					builtinRules: ttsrSettings.builtinRules,
+					disabledRules: ttsrSettings.disabledRules,
+				});
+				if (existingSession.injectedTtsrRules.length > 0) {
+					ttsrManager.restoreInjected(existingSession.injectedTtsrRules);
+				}
+				return { ttsrManager, rulebookRules, alwaysApplyRules, allRules: rulesResult.items };
+			},
+		);
+
+		// Resolve contextFiles up-front (it's needed before tool creation). The
+		// workspace tree scan is slow on large repos and we MUST NOT block startup on
+		// it. On timeout we forward `undefined` to ToolSession; buildSystemPromptInternal
+		// will re-race the same promise through its own withDeadline path. Background
+		// work continues so caches still warm.
+		const raceWithDeadline = async <T>(name: string, work: Promise<T>): Promise<T | undefined> => {
+			let timedOut = false;
+			const result = await Promise.race([
+				work,
+				Bun.sleep(STARTUP_SCAN_DEADLINE_MS).then(() => {
+					timedOut = true;
+					return undefined;
+				}),
+			]);
+			if (timedOut) {
+				logger.warn("Startup scan exceeded deadline; deferring to system prompt fallback", {
+					name,
+					timeoutMs: STARTUP_SCAN_DEADLINE_MS,
+					cwd,
+				});
+			}
+			return result;
+		};
+		const [contextFiles, resolvedWorkspaceTree, watchdogFiles, activeRepoContext, discoveredAdvisors] =
+			await Promise.all([
+				contextFilesPromise,
+				raceWithDeadline("buildWorkspaceTree", workspaceTreePromise),
+				watchdogFilesPromise,
+				activeRepoContextPromise,
+				advisorConfigsPromise,
+			]);
+
+		// The remaining construction state is owned by the enclosing construction
+		// transaction. If any startup step rejects before AgentSession succeeds, its
+		// manager is closed by the catch below; after success, AgentSession.dispose owns
+		// that close.
+		const restrictToolNames = options.restrictToolNames === true;
+		const enableLsp = options.enableLsp ?? !restrictToolNames;
+		const lspReadOnly = options.lspReadOnly ?? restrictToolNames;
+		const asyncMaxJobs = Math.min(100, Math.max(1, settings.get("async.maxJobs") ?? 100));
+		// Only the first top-level session in a process owns an AsyncJobManager.
+		// Subagents inherit the parent's manager via `AsyncJobManager.instance()`
+		// (set below), and any additional top-level session spun up in-process
+		// (e.g. the agent-creation architect in `agent-dashboard.ts`) must share
+		// the live singleton — otherwise its dispose path would clobber the
+		// owning session's manager and break the `task`/`bash` async paths
+		// (issue #1923). The `instance()` guard means later sessions also skip
+		// constructing an orphaned manager that nothing would ever route to.
+		// Delivery is owner-routed: every AgentSession registers its own sink
+		// (see session/async-job-delivery.ts), so the manager takes no default
+		// onJobComplete here.
+		asyncJobManager =
+			!options.parentTaskPrefix && !AsyncJobManager.instance()
+				? new AsyncJobManager({ maxRunningJobs: asyncMaxJobs })
+				: undefined;
+
+		const scopedAsyncJobManager =
+			asyncJobManager ?? (options.parentTaskPrefix ? AsyncJobManager.instance() : undefined);
+
 		const getActiveModelString = (): string | undefined => {
 			const activeModel = agent?.state.model;
 			if (activeModel) return formatModelString(activeModel);
@@ -2542,6 +2548,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			settings,
 			localProtocolOptions,
 			() => (hasSession ? session.getAsyncJobSnapshot() : null),
+			transport => session.attachSessionPeer(transport),
 		);
 
 		credentialDisabledTarget = extensionRunner;
@@ -3260,6 +3267,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			advisorContextPrompt,
 			advisorSharedInstructions: discoveredAdvisors.sharedInstructions,
 			advisorConfigs: discoveredAdvisors.advisors,
+			eventBus,
+			agentRegistry,
+			agentLifecycle: options.agentRegistry ? undefined : AgentLifecycleManager.global(),
+			rootAgentRef: registeredAgentRef,
 			agent,
 			pruneToolDescriptions: inlineToolDescriptors,
 			thinkingLevel: autoThinking ? AUTO_THINKING : effectiveThinkingLevel,
@@ -3401,16 +3412,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		{
 			const originalDispose = session.dispose.bind(session);
 			session.dispose = async () => {
+				let failure: unknown;
 				try {
-					// Reject new session work (eval starts) the moment disposal
-					// begins — the lifecycle await below opens an async gap before
-					// AgentSession.dispose() would otherwise set its guards.
-					session.beginDispose();
+					(session as AgentSession & { beginDispose?: () => void }).beginDispose?.();
 					if (agentKind === "main") {
-						// Top-level teardown owns the global agent lifecycle: park timers,
-						// adopted subagent sessions, revivers. Tear it down while shared
-						// resources (kernels, MCP, LSP) are still live. Subagent disposal
-						// must NOT touch the global lifecycle.
 						const vibeRegistry = VibeSessionRegistry.global();
 						const vibeParentSession = {
 							getAgentId: () => resolvedAgentId,
@@ -3424,17 +3429,22 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						await vibeRegistry.suspendScope(vibeRegistry.ownerScope(vibeParentSession), scopedAsyncJobManager);
 						await AgentLifecycleManager.global().dispose();
 					}
+				} catch (error) {
+					failure = error;
+				}
+				try {
 					await originalDispose();
+				} catch (error) {
+					failure ??= error;
 				} finally {
 					unregisterUnlessParked();
 					unsubscribeCredentialDisabled?.();
 					unsubscribeMcpNotifications?.();
 					unregisterMcpPostmortem?.();
-					// Drop refs so the process-global postmortem list doesn't retain
-					// the bridge closure past explicit dispose.
 					unsubscribeMcpNotifications = undefined;
 					unregisterMcpPostmortem = undefined;
 				}
+				if (failure !== undefined) throw failure;
 			};
 		}
 
@@ -3705,17 +3715,26 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				if (hasRegistered) unregisterUnlessParked();
 			} else {
 				if (hasRegistered) unregisterUnlessParked();
-				if (asyncJobManager) {
-					if (AsyncJobManager.instance() === asyncJobManager) {
-						AsyncJobManager.setInstance(undefined);
-					}
-					await asyncJobManager.dispose({ timeoutMs: 3_000 });
-				}
 				await releaseComputerSessionsForOwner(evalKernelOwnerId);
 				await disposeKernelSessionsByOwner(evalKernelOwnerId);
 				await disposeRubyKernelSessionsByOwner(evalKernelOwnerId);
 				await disposeJuliaKernelSessionsByOwner(evalKernelOwnerId);
+				if (ownsSessionManager && sessionManager) await sessionManager.close();
 				if (ownsAuthStorage) authStorage.close();
+				// A top-level manager is installed before AgentSession exists so
+				// startup tools can use it. If construction fails before the
+				// session takes ownership, release that manager here; otherwise
+				// the process-global singleton survives a failed startup and
+				// blocks the next top-level session from becoming its owner.
+				if (asyncJobManager) {
+					try {
+						await asyncJobManager.dispose({ timeoutMs: 3_000 });
+					} finally {
+						if (AsyncJobManager.instance() === asyncJobManager) {
+							AsyncJobManager.setInstance(undefined);
+						}
+					}
+				}
 			}
 		} catch (cleanupError) {
 			logger.warn("Failed to clean up createAgentSession resources after startup error", {

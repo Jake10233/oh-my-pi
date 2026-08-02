@@ -22,6 +22,7 @@
 #![allow(clippy::trivially_copy_pass_by_ref, reason = "napi env idiom")]
 #![feature(alloc_error_hook)]
 
+pub mod advisory_file_lock;
 pub mod appearance;
 pub mod ast;
 pub mod audio;

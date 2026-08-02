@@ -47,10 +47,21 @@ export * from "./session/redis-session-storage";
 export * from "./session/session-context";
 export * from "./session/session-dump-format";
 export * from "./session/session-entries";
+export * from "./session/session-errors";
+export * from "./session/session-intent-ledger";
 export * from "./session/session-listing";
-export * from "./session/session-loader";
+export {
+	loadSessionMessagesReadOnly,
+	loadSessionReadOnly,
+	lookupSessionIntentReadOnly,
+	type ReadonlySessionSnapshot,
+	readSessionContentReadOnly,
+	reduceEntriesReadOnly,
+} from "./session/session-loader";
 export * from "./session/session-manager";
 export * from "./session/session-migrations";
+export * from "./session/session-peer-protocol";
+export * from "./session/session-peer-ui";
 export * from "./session/session-storage";
 export * from "./session/sql-session-storage";
 export * from "./task/executor";

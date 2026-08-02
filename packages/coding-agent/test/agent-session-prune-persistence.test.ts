@@ -7,6 +7,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { loadSessionReadOnly } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
@@ -152,10 +153,15 @@ describe("AgentSession per-turn prune persistence", () => {
 		await sessionManager.flush();
 		const sessionFile = sessionManager.getSessionFile();
 		if (!sessionFile) throw new Error("Expected a persisted session file");
-		const reloaded = await SessionManager.open(sessionFile, tempDir.path());
-		const rebuilt = reloaded
-			.buildSessionContext()
-			.messages.find(candidate => candidate.role === "toolResult" && candidate.toolCallId === BIG_CALL_ID);
+		const snapshot = await loadSessionReadOnly(sessionFile);
+		const rebuiltEntry = snapshot.entries.find(
+			candidate =>
+				candidate.type === "message" &&
+				candidate.message.role === "toolResult" &&
+				candidate.message.toolCallId === BIG_CALL_ID,
+		);
+		if (rebuiltEntry?.type !== "message") throw new Error("Expected the seeded tool result entry");
+		const rebuilt = rebuiltEntry.message;
 		if (rebuilt?.role !== "toolResult" || !Array.isArray(rebuilt.content)) {
 			throw new Error("Expected the seeded tool result in the from-disk rebuild");
 		}

@@ -1,10 +1,85 @@
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
-import { hasFsCode, isEnoent, logger, peekFileEnds, Snowflake, toError } from "@oh-my-pi/pi-utils";
+import { hasFsCode, isEnoent, logger, Snowflake, toError } from "@oh-my-pi/pi-utils";
 import { overlayTitleSlotContent, type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
 
+import { discoverSessionTreeJournalPaths, type SessionTreeLeaseSet } from "./session-tree-leases";
+
 const utf8Decoder = new TextDecoder("utf-8");
+const secureOpenFlags = (() => {
+	const noFollow = fs.constants.O_NOFOLLOW;
+	// Node does not expose O_CLOEXEC on Darwin, although the kernel flag is stable.
+	const cloexec =
+		(fs.constants as typeof fs.constants & { O_CLOEXEC?: number }).O_CLOEXEC ??
+		(process.platform === "darwin" ? 0x01000000 : process.platform === "linux" ? 0x80000 : undefined);
+	if (typeof noFollow !== "number" || typeof cloexec !== "number") return undefined;
+	return noFollow | cloexec;
+})();
+
+function requireSecureOpenFlags(): number {
+	if (secureOpenFlags === undefined) {
+		const error = new Error("Secure no-follow file opens are unavailable on this platform");
+		(error as NodeJS.ErrnoException).code = "EOPNOTSUPP";
+		throw error;
+	}
+	return secureOpenFlags;
+}
+
+function assertRegularSingleLink(stats: fs.Stats, filePath: string): void {
+	if (!stats.isFile() || stats.nlink !== 1) {
+		const error = new Error(`Session path is not a regular single-link file: ${filePath}`);
+		(error as NodeJS.ErrnoException).code = "ELOOP";
+		throw error;
+	}
+}
+
+function validateTargetPath(filePath: string): void {
+	try {
+		const stats = fs.lstatSync(filePath);
+		assertRegularSingleLink(stats, filePath);
+	} catch (error) {
+		if (!isEnoent(error)) throw error;
+	}
+}
+
+function openSecureSync(filePath: string, flags: number, mode?: number): number {
+	const fd = fs.openSync(filePath, flags | requireSecureOpenFlags(), mode);
+	try {
+		assertRegularSingleLink(fs.fstatSync(fd), filePath);
+		return fd;
+	} catch (error) {
+		try {
+			fs.closeSync(fd);
+		} catch {}
+		throw error;
+	}
+}
+
+async function openSecure(filePath: string, flags: number, mode?: number): Promise<fsp.FileHandle> {
+	const handle = await fsp.open(filePath, flags | requireSecureOpenFlags(), mode);
+	try {
+		assertRegularSingleLink(await handle.stat(), filePath);
+		return handle;
+	} catch (error) {
+		await handle.close().catch(() => {});
+		throw error;
+	}
+}
+
+function createSecureTempSync(tempPath: string, content: string): void {
+	const fd = fs.openSync(
+		tempPath,
+		fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | requireSecureOpenFlags(),
+		0o600,
+	);
+	try {
+		assertRegularSingleLink(fs.fstatSync(fd), tempPath);
+		fs.writeFileSync(fd, content, "utf8");
+	} finally {
+		fs.closeSync(fd);
+	}
+}
 
 export interface SessionStorageStat {
 	size: number;
@@ -20,8 +95,8 @@ export interface SessionStorageWriter {
 	 * `line` MUST include the trailing newline.
 	 */
 	append(line: string): Promise<void>;
-	/** Resolve once all queued appends complete. No fsync. */
 	flush(): Promise<void>;
+	flushDurable?: () => Promise<"durable" | "process_lifetime">;
 	/** False once close() has begun/finished. */
 	isOpen(): boolean;
 	close(): Promise<void>;
@@ -62,9 +137,12 @@ export interface SessionStorage {
 	writeText(path: string, content: string): Promise<void>;
 	writeTextAtomic(path: string, content: string, options?: WriteTextAtomicOptions): Promise<void>;
 	rename(path: string, nextPath: string): Promise<void>;
+	openWriter(
+		path: string,
+		options?: { flags?: "a" | "w"; onError?: (err: Error) => void; beforeEffect?: () => void },
+	): SessionStorageWriter;
 	unlink(path: string): Promise<void>;
-	deleteSessionWithArtifacts(sessionPath: string): Promise<void>;
-	openWriter(path: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }): SessionStorageWriter;
+	deleteSessionWithArtifacts(sessionPath: string, ownership?: SessionTreeLeaseSet): Promise<void>;
 	/**
 	 * Wait for every backing write scheduled by this storage to become durably
 	 * visible. Sync backends (file, memory) return immediately because their
@@ -87,21 +165,48 @@ const writerRegistry = new FinalizationRegistry<number>(fd => {
 
 class FileSessionStorageWriter implements SessionStorageWriter {
 	#fd: number;
+	#path: string;
 	#closed = false;
 	#error: Error | undefined;
 	#onError: ((err: Error) => void) | undefined;
+	#beforeEffect: (() => void) | undefined;
 
-	constructor(fpath: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }) {
+	constructor(
+		fpath: string,
+		options?: { flags?: "a" | "w"; onError?: (err: Error) => void; beforeEffect?: () => void },
+	) {
+		this.#path = fpath;
 		this.#onError = options?.onError;
+		this.#beforeEffect = options?.beforeEffect;
 		const flags = options?.flags ?? "a";
-		// Ensure parent directory exists
 		const dir = path.dirname(fpath);
-		if (!fs.existsSync(dir)) {
-			fs.mkdirSync(dir, { recursive: true });
+		if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+		const access = fs.constants.O_WRONLY;
+		try {
+			this.#fd = fs.openSync(
+				fpath,
+				access |
+					fs.constants.O_CREAT |
+					fs.constants.O_EXCL |
+					(flags === "a" ? fs.constants.O_APPEND : 0) |
+					requireSecureOpenFlags(),
+				0o600,
+			);
+			try {
+				assertRegularSingleLink(fs.fstatSync(this.#fd), fpath);
+			} catch (validationError) {
+				fs.closeSync(this.#fd);
+				throw validationError;
+			}
+		} catch (error) {
+			if (!hasFsCode(error, "EEXIST")) throw error;
+			validateTargetPath(fpath);
+			this.#fd = openSecureSync(fpath, access | (flags === "a" ? fs.constants.O_APPEND : 0));
 		}
-		// Open file once, keep fd for lifetime
-		this.#fd = fs.openSync(fpath, flags === "w" ? "w" : "a");
-		// Register for cleanup if abandoned without close()
+		if (flags === "w") {
+			this.#beforeEffect?.();
+			fs.ftruncateSync(this.#fd, 0);
+		}
 		writerRegistry.register(this, this.#fd, this);
 	}
 
@@ -117,12 +222,11 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		if (this.#error) throw this.#error;
 		try {
 			const buf = Buffer.from(line, "utf-8");
+			this.#beforeEffect?.();
 			let offset = 0;
 			while (offset < buf.length) {
 				const written = fs.writeSync(this.#fd, buf, offset, buf.length - offset);
-				if (written === 0) {
-					throw new Error("Short write");
-				}
+				if (written === 0) throw new Error("Short write");
 				offset += written;
 			}
 		} catch (err) {
@@ -132,6 +236,18 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 
 	async flush(): Promise<void> {
 		if (this.#error) throw this.#error;
+	}
+
+	async flushDurable(): Promise<"durable"> {
+		if (this.#error) throw this.#error;
+		fs.fsyncSync(this.#fd);
+		const dirFd = fs.openSync(path.dirname(this.#path), fs.constants.O_RDONLY | requireSecureOpenFlags());
+		try {
+			fs.fsyncSync(dirFd);
+		} finally {
+			fs.closeSync(dirFd);
+		}
+		return "durable";
 	}
 
 	isOpen(): boolean {
@@ -170,41 +286,42 @@ export class FileSessionStorage implements SessionStorage {
 		const dir = path.dirname(fpath);
 		this.ensureDirSync(dir);
 		const tempPath = path.join(dir, `.${path.basename(fpath)}.${Snowflake.next()}.tmp`);
+		let tempCreated = false;
 		try {
-			fs.writeFileSync(tempPath, content);
+			createSecureTempSync(tempPath, content);
+			tempCreated = true;
+			validateTargetPath(fpath);
 			fs.renameSync(tempPath, fpath);
+			this.#syncDirectory(dir);
 		} catch (err) {
-			try {
-				if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
-			} catch (cleanupErr) {
-				if (!isEnoent(cleanupErr)) {
-					logger.warn("Failed to remove session rewrite temp file", {
-						sessionFile: fpath,
-						tempPath,
-						error: toError(cleanupErr).message,
-					});
-				}
-			}
+			if (tempCreated) this.#discardTemp(tempPath, fpath);
 			if (hasFsCode(err, "EPERM")) {
-				fs.writeFileSync(fpath, content);
+				validateTargetPath(fpath);
+				const fd = openSecureSync(fpath, fs.constants.O_WRONLY);
+				try {
+					fs.ftruncateSync(fd, 0);
+					fs.writeFileSync(fd, content, "utf8");
+					fs.fsyncSync(fd);
+				} finally {
+					fs.closeSync(fd);
+				}
+				this.#syncDirectory(dir);
 				return;
 			}
 			throw toError(err);
 		}
 	}
-
 	async updateSessionTitle(fpath: string, update: SessionTitleUpdate): Promise<void> {
-		const fd = fs.openSync(fpath, "r+");
+		const fd = openSecureSync(fpath, fs.constants.O_RDWR);
 		try {
 			const buf = Buffer.from(serializeTitleSlot(update), "utf-8");
 			let offset = 0;
 			while (offset < buf.length) {
 				const written = fs.writeSync(fd, buf, offset, buf.length - offset, offset);
-				if (written === 0) {
-					throw new Error("Short write");
-				}
+				if (written === 0) throw new Error("Short write");
 				offset += written;
 			}
+			fs.fsyncSync(fd);
 		} catch (err) {
 			throw toError(err);
 		} finally {
@@ -212,9 +329,14 @@ export class FileSessionStorage implements SessionStorage {
 		}
 	}
 
-	statSync(path: string): SessionStorageStat {
-		const stats = fs.statSync(path);
-		return { size: stats.size, mtimeMs: stats.mtimeMs, mtime: stats.mtime };
+	statSync(fpath: string): SessionStorageStat {
+		const fd = openSecureSync(fpath, fs.constants.O_RDONLY);
+		try {
+			const stats = fs.fstatSync(fd);
+			return { size: stats.size, mtimeMs: stats.mtimeMs, mtime: stats.mtime };
+		} finally {
+			fs.closeSync(fd);
+		}
 	}
 
 	listFilesSync(dir: string, pattern: string): string[] {
@@ -225,9 +347,9 @@ export class FileSessionStorage implements SessionStorage {
 		}
 	}
 
-	async exists(path: string): Promise<boolean> {
+	async exists(fpath: string): Promise<boolean> {
 		try {
-			await fs.promises.access(path);
+			validateTargetPath(fpath);
 			return true;
 		} catch (err) {
 			if (isEnoent(err)) return false;
@@ -235,41 +357,73 @@ export class FileSessionStorage implements SessionStorage {
 		}
 	}
 
-	readText(path: string): Promise<string> {
-		return Bun.file(path).text();
+	async readText(fpath: string): Promise<string> {
+		const handle = await openSecure(fpath, fs.constants.O_RDONLY);
+		try {
+			return await handle.readFile({ encoding: "utf8" });
+		} finally {
+			await handle.close();
+		}
 	}
 
-	async readTextSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]> {
-		return peekFileEnds(path, prefixBytes, suffixBytes, (head, tail) => [
-			utf8Decoder.decode(head),
-			utf8Decoder.decode(tail),
-		]);
+	async readTextSlices(fpath: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]> {
+		const handle = await openSecure(fpath, fs.constants.O_RDONLY);
+		try {
+			const stats = await handle.stat();
+			const headLength = Math.min(Math.max(prefixBytes, 0), stats.size);
+			const tailLength = Math.min(Math.max(suffixBytes, 0), stats.size);
+			const head = Buffer.alloc(headLength);
+			const tail = Buffer.alloc(tailLength);
+			if (headLength) await handle.read(head, 0, headLength, 0);
+			if (tailLength) await handle.read(tail, 0, tailLength, Math.max(0, stats.size - tailLength));
+			return [utf8Decoder.decode(head), utf8Decoder.decode(tail)];
+		} finally {
+			await handle.close();
+		}
 	}
 
-	async writeText(path: string, content: string): Promise<void> {
-		await Bun.write(path, content, { createPath: true });
+	async writeText(fpath: string, content: string): Promise<void> {
+		const dir = path.dirname(fpath);
+		await fs.promises.mkdir(dir, { recursive: true });
+		validateTargetPath(fpath);
+		let handle: fsp.FileHandle;
+		try {
+			handle = await openSecure(fpath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
+		} catch (err) {
+			if (!hasFsCode(err, "EEXIST")) throw err;
+			validateTargetPath(fpath);
+			handle = await openSecure(fpath, fs.constants.O_WRONLY);
+		}
+		try {
+			await handle.truncate(0);
+			await handle.writeFile(content, "utf8");
+		} finally {
+			await handle.close();
+		}
 	}
 
 	async writeTextAtomic(fpath: string, content: string, options?: WriteTextAtomicOptions): Promise<void> {
 		const dir = path.resolve(fpath, "..");
 		const tempPath = path.join(dir, `.${path.basename(fpath)}.${Snowflake.next()}.tmp`);
 		await fs.promises.mkdir(dir, { recursive: true });
+		let tempCreated = false;
 		try {
-			await fs.promises.writeFile(tempPath, content);
+			createSecureTempSync(tempPath, content);
+			tempCreated = true;
+			validateTargetPath(fpath);
 		} catch (err) {
-			this.#discardTemp(tempPath, fpath);
+			if (tempCreated) this.#discardTemp(tempPath, fpath);
 			throw toError(err);
 		}
-		// Guard-check + rename MUST NOT be separated by an await. A concurrent
-		// synchronous rewrite (flushSync -> #rewriteSynchronously) can otherwise
-		// publish a fresh body between the check and the rename, and this stale
-		// staged body would overwrite it. Sync rename closes that window.
+		// Guard-check + rename MUST NOT be separated by an await.
 		if (options?.commitGuard && !options.commitGuard()) {
 			this.#discardTemp(tempPath, fpath);
 			return;
 		}
 		try {
+			validateTargetPath(fpath);
 			this.renameSync(tempPath, fpath);
+			this.#syncDirectory(dir);
 			return;
 		} catch (err) {
 			if (!hasFsCode(err, "EPERM")) {
@@ -278,6 +432,7 @@ export class FileSessionStorage implements SessionStorage {
 			}
 			try {
 				this.#replaceSessionFileAfterEpermSync(tempPath, fpath, err, options?.commitGuard);
+				this.#syncDirectory(dir);
 			} catch (fallbackErr) {
 				this.#discardTemp(tempPath, fpath);
 				throw fallbackErr;
@@ -316,24 +471,30 @@ export class FileSessionStorage implements SessionStorage {
 	): void {
 		const dir = path.resolve(targetPath, "..");
 		const backupPath = path.join(dir, `${path.basename(targetPath)}.${Snowflake.next()}.bak`);
+		validateTargetPath(targetPath);
+		try {
+			fs.lstatSync(backupPath);
+			throw new Error(`Refusing preexisting backup path: ${backupPath}`);
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
+		}
 		try {
 			this.renameSync(targetPath, backupPath);
+			const backupFd = openSecureSync(backupPath, fs.constants.O_RDONLY);
+			fs.closeSync(backupFd);
 		} catch (moveAsideError) {
 			if (isEnoent(moveAsideError)) {
 				if (commitGuard && !commitGuard()) {
 					this.#discardTemp(tempPath, targetPath);
 					return;
 				}
+				validateTargetPath(targetPath);
 				this.renameSync(tempPath, targetPath);
 				return;
 			}
 			throw toError(renameError);
 		}
 		if (commitGuard && !commitGuard()) {
-			// A concurrent synchronous rewrite published a fresh body between the
-			// move-aside and this point. Restore the moved-aside file so we do
-			// not overwrite it with our staged (stale) body, and drop the temp
-			// so `writeTextAtomic`'s "discard on abandon" contract holds.
 			try {
 				this.renameSync(backupPath, targetPath);
 			} catch (restoreErr) {
@@ -347,6 +508,7 @@ export class FileSessionStorage implements SessionStorage {
 			return;
 		}
 		try {
+			validateTargetPath(targetPath);
 			this.renameSync(tempPath, targetPath);
 		} catch (replaceError) {
 			try {
@@ -375,25 +537,41 @@ export class FileSessionStorage implements SessionStorage {
 		}
 	}
 
-	async rename(path: string, nextPath: string): Promise<void> {
+	#syncDirectory(dir: string): void {
+		const fd = fs.openSync(dir, fs.constants.O_RDONLY | requireSecureOpenFlags());
 		try {
-			await fs.promises.rename(path, nextPath);
+			fs.fsyncSync(fd);
+		} finally {
+			fs.closeSync(fd);
+		}
+	}
+
+	async rename(sourcePath: string, nextPath: string): Promise<void> {
+		try {
+			validateTargetPath(sourcePath);
+			validateTargetPath(nextPath);
+			fs.renameSync(sourcePath, nextPath);
+			this.#syncDirectory(path.dirname(nextPath));
 		} catch (err) {
 			throw toError(err);
 		}
 	}
 
-	unlink(path: string): Promise<void> {
-		return fs.promises.unlink(path);
+	async unlink(filePath: string): Promise<void> {
+		validateTargetPath(filePath);
+		await fs.promises.unlink(filePath);
+		this.#syncDirectory(path.dirname(filePath));
 	}
-
 	drain(): Promise<void> {
 		// File writes complete synchronously in-body via fs.writeFileSync /
 		// fs.renameSync, so there is no queued work to await.
 		return Promise.resolve();
 	}
 
-	openWriter(path: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }): SessionStorageWriter {
+	openWriter(
+		path: string,
+		options?: { flags?: "a" | "w"; onError?: (err: Error) => void; beforeEffect?: () => void },
+	): SessionStorageWriter {
 		return new FileSessionStorageWriter(path, options);
 	}
 
@@ -401,7 +579,14 @@ export class FileSessionStorage implements SessionStorage {
 	 * Delete a session file and its artifacts directory.
 	 * Artifacts are stored in a sibling directory with the same name minus .jsonl extension.
 	 */
-	async deleteSessionWithArtifacts(sessionPath: string): Promise<void> {
+	async deleteSessionWithArtifacts(sessionPath: string, ownership?: SessionTreeLeaseSet): Promise<void> {
+		const journals = discoverSessionTreeJournalPaths(sessionPath);
+		if (journals.length > 1) {
+			if (!ownership) throw new Error(`Nested session deletion requires tree lease ownership: ${sessionPath}`);
+			for (const journal of journals) ownership.assertOwned(journal);
+		} else if (ownership) {
+			ownership.assertOwned(sessionPath);
+		}
 		// Delete the session file itself
 		await this.unlink(sessionPath);
 
@@ -438,16 +623,19 @@ class MemorySessionStorageWriter implements SessionStorageWriter {
 	#closed = false;
 	#error: Error | undefined;
 	#onError: ((err: Error) => void) | undefined;
+	#beforeEffect: (() => void) | undefined;
 
 	constructor(
 		storage: MemorySessionStorage,
 		path: string,
-		options?: { flags?: "a" | "w"; onError?: (err: Error) => void },
+		options?: { flags?: "a" | "w"; onError?: (err: Error) => void; beforeEffect?: () => void },
 	) {
 		this.#storage = storage;
 		this.#path = path;
 		this.#onError = options?.onError;
+		this.#beforeEffect = options?.beforeEffect;
 		if ((options?.flags ?? "a") === "w") {
+			this.#beforeEffect?.();
 			this.#storage.writeTextSync(path, "");
 		}
 	}
@@ -463,7 +651,7 @@ class MemorySessionStorageWriter implements SessionStorageWriter {
 		if (this.#closed) throw new Error("Writer closed");
 		if (this.#error) throw this.#error;
 		try {
-			// O(1) append — push onto the path's indexed in-memory entry.
+			this.#beforeEffect?.();
 			this.#storage.appendSync(this.#path, line);
 		} catch (err) {
 			throw this.#recordError(err);
@@ -472,6 +660,10 @@ class MemorySessionStorageWriter implements SessionStorageWriter {
 
 	async flush(): Promise<void> {
 		if (this.#error) throw this.#error;
+	}
+	async flushDurable(): Promise<"process_lifetime"> {
+		if (this.#error) throw this.#error;
+		return "process_lifetime";
 	}
 
 	isOpen(): boolean {
@@ -615,10 +807,10 @@ export class MemorySessionStorage implements SessionStorage {
 	// do not re-join stale history. Later appends still stay O(1) by pushing
 	// after that materialized chunk. Prefix/suffix reads binary-search byte
 	// offsets and join only the requested window.
-	#files = new Map<string, MemoryFileEntry>();
+	files = new Map<string, MemoryFileEntry>();
 
-	#requireEntry(path: string): MemoryFileEntry {
-		const entry = this.#files.get(path);
+	requireEntry(path: string): MemoryFileEntry {
+		const entry = this.files.get(path);
 		if (!entry) throw new Error(`File not found: ${path}`);
 		return entry;
 	}
@@ -628,16 +820,16 @@ export class MemorySessionStorage implements SessionStorage {
 	}
 
 	existsSync(path: string): boolean {
-		return this.#files.has(path);
+		return this.files.has(path);
 	}
 
 	writeTextSync(path: string, content: string): void {
-		this.#files.set(path, createMemoryFileEntry(content, Date.now()));
+		this.files.set(path, createMemoryFileEntry(content, Date.now()));
 	}
 
 	async updateSessionTitle(path: string, update: SessionTitleUpdate): Promise<void> {
-		const entry = this.#requireEntry(path);
-		this.#files.set(
+		const entry = this.requireEntry(path);
+		this.files.set(
 			path,
 			createMemoryFileEntry(overlayTitleSlotContent(materializeMemoryEntry(entry), update), Date.now()),
 		);
@@ -650,33 +842,28 @@ export class MemorySessionStorage implements SessionStorage {
 	 */
 	appendSync(path: string, chunk: string): void {
 		const mtimeMs = Date.now();
-		let entry = this.#files.get(path);
+		let entry = this.files.get(path);
 		if (!entry) {
 			entry = createMemoryFileEntry("", mtimeMs);
-			this.#files.set(path, entry);
+			this.files.set(path, entry);
 		}
 		appendMemoryChunk(entry, chunk);
 		entry.mtimeMs = mtimeMs;
 	}
 
 	statSync(path: string): SessionStorageStat {
-		const entry = this.#requireEntry(path);
-		return {
-			size: entry.size,
-			mtimeMs: entry.mtimeMs,
-			mtime: new Date(entry.mtimeMs),
-		};
+		const entry = this.requireEntry(path);
+		return { size: entry.size, mtimeMs: entry.mtimeMs, mtime: new Date(entry.mtimeMs) };
 	}
 
 	listFilesSync(dir: string, pattern: string): string[] {
 		const prefix = dir.endsWith("/") ? dir : `${dir}/`;
 		const files: string[] = [];
-		for (const path of this.#files.keys()) {
-			if (!path.startsWith(prefix)) continue;
-			const name = path.slice(prefix.length);
-			if (name.includes("/") || name.includes("\\")) continue;
-			if (!matchesPattern(name, pattern)) continue;
-			files.push(path);
+		for (const filePath of this.files.keys()) {
+			if (!filePath.startsWith(prefix)) continue;
+			const name = filePath.slice(prefix.length);
+			if (name.includes("/") || name.includes("\\") || !matchesPattern(name, pattern)) continue;
+			files.push(filePath);
 		}
 		return files;
 	}
@@ -686,13 +873,13 @@ export class MemorySessionStorage implements SessionStorage {
 	}
 
 	readText(path: string): Promise<string> {
-		const entry = this.#files.get(path);
+		const entry = this.files.get(path);
 		if (!entry) return Promise.reject(new Error(`File not found: ${path}`));
 		return Promise.resolve(materializeMemoryEntry(entry));
 	}
 
 	readTextSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]> {
-		const entry = this.#files.get(path);
+		const entry = this.files.get(path);
 		if (!entry) return Promise.reject(new Error(`File not found: ${path}`));
 		return Promise.resolve([sliceChunksHead(entry, prefixBytes), sliceChunksTail(entry, suffixBytes)]);
 	}
@@ -709,17 +896,18 @@ export class MemorySessionStorage implements SessionStorage {
 	}
 
 	rename(path: string, nextPath: string): Promise<void> {
-		const entry = this.#files.get(path);
+		const entry = this.files.get(path);
 		if (!entry) return Promise.reject(new Error(`File not found: ${path}`));
-		this.#files.set(nextPath, entry);
-		this.#files.delete(path);
+		this.files.set(nextPath, entry);
+		this.files.delete(path);
 		return Promise.resolve();
 	}
 
 	unlink(path: string): Promise<void> {
-		this.#files.delete(path);
+		this.files.delete(path);
 		return Promise.resolve();
 	}
+
 	deleteSessionWithArtifacts(_sessionPath: string): Promise<void> {
 		return Promise.resolve();
 	}
@@ -728,7 +916,10 @@ export class MemorySessionStorage implements SessionStorage {
 		return Promise.resolve();
 	}
 
-	openWriter(path: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }): SessionStorageWriter {
+	openWriter(
+		path: string,
+		options?: { flags?: "a" | "w"; onError?: (err: Error) => void; beforeEffect?: () => void },
+	): SessionStorageWriter {
 		return new MemorySessionStorageWriter(this, path, options);
 	}
 }

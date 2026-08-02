@@ -53,6 +53,7 @@ import type { AsyncJobSnapshot } from "../../session/agent-session";
 import type { CompactMode } from "../../session/compact-modes";
 import type { CustomMessage, CustomMessagePayload } from "../../session/messages";
 import type { ReadonlySessionManager, SessionManager } from "../../session/session-manager";
+import type { SessionPeerAttachment, SessionPeerTransport } from "../../session/session-peer-protocol";
 import type {
 	BashToolDetails,
 	BashToolInput,
@@ -464,6 +465,8 @@ export interface ExtensionContext {
 	setTimeout(callback: (...args: unknown[]) => void, ms?: number, ...args: unknown[]): Timer;
 	/** Clear a timer scheduled via {@link setInterval} or {@link setTimeout}. */
 	clearTimer(timer: Timer): void;
+	/** Attach a trusted transport to this top-level session's peer host. */
+	attachSessionPeer(transport: SessionPeerTransport): SessionPeerAttachment;
 }
 
 /**
@@ -1500,6 +1503,7 @@ export interface ExtensionContextActions {
 	getContextUsage: () => ContextUsage | undefined;
 	compact: (instructionsOrOptions?: string | CompactOptions) => Promise<void>;
 	getSystemPrompt: () => string[];
+	attachSessionPeer?: (transport: SessionPeerTransport) => SessionPeerAttachment;
 }
 
 /** Actions for ExtensionCommandContext (ctx.* in command handlers). */

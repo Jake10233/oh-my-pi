@@ -199,17 +199,17 @@ describe("RPC subagent registry", () => {
 			expected: RpcSessionChangeResult;
 		}> = [
 			{
-				command: { type: "new_session", parentSession: "/tmp/parent.jsonl" },
+				command: { type: "new_session", intentId: "intent-new-session", parentSession: "/tmp/parent.jsonl" },
 				session: createSessionChangeSession({ newSession: true }),
 				expected: { type: "new_session", data: { cancelled: false } },
 			},
 			{
-				command: { type: "switch_session", sessionPath: "/tmp/next.jsonl" },
+				command: { type: "switch_session", intentId: "intent-switch-session", sessionPath: "/tmp/next.jsonl" },
 				session: createSessionChangeSession({ switchSession: true }),
 				expected: { type: "switch_session", data: { cancelled: false } },
 			},
 			{
-				command: { type: "branch", entryId: "entry-1" },
+				command: { type: "branch", intentId: "intent-branch", entryId: "entry-1" },
 				session: createSessionChangeSession({
 					branch: { selectedText: "Branch text", selectedImages: [], cancelled: false },
 				}),
@@ -240,17 +240,17 @@ describe("RPC subagent registry", () => {
 			expected: RpcSessionChangeResult;
 		}> = [
 			{
-				command: { type: "new_session", parentSession: "/tmp/parent.jsonl" },
+				command: { type: "new_session", intentId: "intent-new-session", parentSession: "/tmp/parent.jsonl" },
 				session: createSessionChangeSession({ newSession: false }),
 				expected: { type: "new_session", data: { cancelled: true } },
 			},
 			{
-				command: { type: "switch_session", sessionPath: "/tmp/next.jsonl" },
+				command: { type: "switch_session", intentId: "intent-switch-session", sessionPath: "/tmp/next.jsonl" },
 				session: createSessionChangeSession({ switchSession: false }),
 				expected: { type: "switch_session", data: { cancelled: true } },
 			},
 			{
-				command: { type: "branch", entryId: "entry-1" },
+				command: { type: "branch", intentId: "intent-branch", entryId: "entry-1" },
 				session: createSessionChangeSession({ branch: { selectedText: "", selectedImages: [], cancelled: true } }),
 				expected: { type: "branch", data: { text: "", cancelled: true } },
 			},
@@ -387,7 +387,7 @@ const progress = {
 	cost: 0,
 	durationMs: 0
 };
-write({ type: "ready" });
+write({ type: "ready", protocolVersion: 2, maxFrameBytes: 1024 * 1024, maxReassembledFrameBytes: 64 * 1024 * 1024 });
 process.stdin.on("data", chunk => {
 	buffer += chunk.toString("utf8");
 	let index = buffer.indexOf("\\n");
@@ -400,7 +400,7 @@ process.stdin.on("data", chunk => {
 });
 function handle(frame) {
 	if (frame.type === "set_subagent_subscription") {
-		write({ id: frame.id, type: "response", command: "set_subagent_subscription", success: true, data: { level: frame.level } });
+		write({ id: frame.id, type: "response", command: "set_subagent_subscription", success: true, intentId: frame.intentId, data: { level: frame.level } });
 		return;
 	}
 	if (frame.type === "get_subagents") {
@@ -412,7 +412,7 @@ function handle(frame) {
 		return;
 	}
 	if (frame.type === "prompt") {
-		write({ id: frame.id, type: "response", command: "prompt", success: true });
+		write({ id: frame.id, type: "response", command: "prompt", success: true, intentId: frame.intentId });
 		write({ type: "notice", level: "info", message: "subagent test" });
 		write({ type: "subagent_lifecycle", payload: { id: "SubagentA", index: 0, agent: "task", agentSource: "bundled", status: "started", sessionFile: "/tmp/subagent.jsonl" } });
 		write({ type: "subagent_progress", payload: { index: 0, agent: "task", agentSource: "bundled", task: "Do work", assignment: "Implement work", sessionFile: "/tmp/subagent.jsonl", progress } });

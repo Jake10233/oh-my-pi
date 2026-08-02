@@ -28,6 +28,7 @@ import { HookSelectorComponent, type HookSelectorSlider } from "../../modes/comp
 import { getAvailableThemesWithPaths, getThemeByName, setTheme, type Theme, theme } from "../../modes/theme/theme";
 import type { InteractiveModeContext, InteractiveSelectorDialogOptions } from "../../modes/types";
 import { normalizeCustomMessagePayload, USER_INTERRUPT_LABEL } from "../../session/messages";
+import { isSessionPeerUiValue } from "../../session/session-peer-ui";
 import { setExtensionTerminalTitle, setSessionTerminalTitle } from "../../utils/title-generator";
 
 const MAX_WIDGET_LINES = 10;
@@ -59,6 +60,9 @@ function toWireSelectOptions(options: ExtensionUISelectItem[]): CollabUiSelectIt
 				? { label: option.label, description: option.description }
 				: { label: option.label },
 	);
+}
+function isAskDialogResult(value: unknown): value is ExtensionAskDialogResult {
+	return isSessionPeerUiValue("askDialog", value) && typeof value === "object" && value !== null && "kind" in value;
 }
 
 export class ExtensionUiController {
@@ -195,6 +199,7 @@ export class ExtensionUiController {
 			getContextUsage: () => this.ctx.session.getContextUsage(),
 			compact: instructionsOrOptions => this.#compactSession(instructionsOrOptions),
 			getSystemPrompt: () => this.ctx.session.systemPrompt,
+			attachSessionPeer: transport => this.ctx.session.attachSessionPeer(transport),
 		};
 		const commandActions: ExtensionCommandContextActions = {
 			getContextUsage: () => this.ctx.session.getContextUsage(),
@@ -428,6 +433,7 @@ export class ExtensionUiController {
 			getContextUsage: () => this.ctx.session.getContextUsage(),
 			compact: instructionsOrOptions => this.#compactSession(instructionsOrOptions),
 			getSystemPrompt: () => this.ctx.session.systemPrompt,
+			attachSessionPeer: transport => this.ctx.session.attachSessionPeer(transport),
 		};
 		const commandActions: ExtensionCommandContextActions = {
 			getContextUsage: () => this.ctx.session.getContextUsage(),
@@ -595,6 +601,18 @@ export class ExtensionUiController {
 		questions: ExtensionAskDialogQuestion[],
 		dialogOptions?: ExtensionUIDialogOptions,
 	): Promise<ExtensionAskDialogResult | undefined> {
+		const broker = this.ctx.sessionPeerUiBroker;
+		if (broker && !this.ctx.collabHost) {
+			const outcome = await broker.request(
+				{ method: "askDialog", payload: { questions: questions.map(question => ({ ...question })) } },
+				{
+					signal: dialogOptions?.signal,
+					local: (derivedSignal: AbortSignal) =>
+						this.#showLocalAskDialog(questions, { ...dialogOptions, signal: derivedSignal }),
+				},
+			);
+			return outcome.reason === "answered" && isAskDialogResult(outcome.value) ? outcome.value : undefined;
+		}
 		const host = this.ctx.collabHost;
 		if (!host) return this.#showLocalAskDialog(questions, dialogOptions);
 		const localAbort = new AbortController();
@@ -711,19 +729,26 @@ export class ExtensionUiController {
 			};
 		});
 	}
-
-	/**
-	 * Race the local hook dialog against a mirrored guest ask. First *answer*
-	 * wins and cancels the other side. A remote `unavailable` settlement
-	 * (collab teardown, relay drop, abort) is NOT an answer: the local dialog
-	 * keeps running — the host user may be mid-keystroke in it — and its
-	 * eventual result is returned.
-	 */
 	async #raceCollabDialog(
 		request: CollabUiRequestDraft,
 		signal: AbortSignal | undefined,
 		local: (signal: AbortSignal | undefined) => Promise<string | undefined>,
 	): Promise<string | undefined> {
+		const broker = this.ctx.sessionPeerUiBroker;
+		if (broker && !this.ctx.collabHost) {
+			const { kind, ...payload } = request;
+			const outcome = await broker.request(
+				{
+					method: kind,
+					payload,
+				},
+				{
+					signal,
+					local: (derivedSignal: AbortSignal) => local(derivedSignal),
+				},
+			);
+			return outcome.reason === "answered" && typeof outcome.value === "string" ? outcome.value : undefined;
+		}
 		const host = this.ctx.collabHost;
 		if (!host) return local(signal);
 		const localAbort = new AbortController();

@@ -155,7 +155,6 @@ describe("SessionManager.moveTo", () => {
 		session.appendMessage({ role: "user", content: "hello", timestamp: 1 });
 		session.appendMessage(makeAssistantMessage());
 		await session.flush();
-		await session.close();
 
 		const oldFile = session.getSessionFile()!;
 		// Delete the file to simulate unexpected removal

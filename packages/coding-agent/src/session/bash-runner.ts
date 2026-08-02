@@ -227,6 +227,7 @@ export class BashRunner {
 						? currentDestination
 						: { kind: "branch", manager, parentId: transition.oldLeafId };
 			} else if (transition.detachedManager) {
+				transition.detachedManager.activateTransferredWriterLease();
 				oldDestination = { kind: "detached", manager: transition.detachedManager };
 			}
 		}

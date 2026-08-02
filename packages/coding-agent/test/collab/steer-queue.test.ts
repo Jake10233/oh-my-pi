@@ -16,6 +16,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/collab/protocol";
 import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { attachCollabCore } from "./helpers/core-fake";
 
 interface RelayData {
 	role: "host" | "guest";
@@ -98,7 +99,7 @@ function makeStreamingHostContext(): StreamingHostHarness {
 				header: { type: "session", id: "sess-1", timestamp: new Date().toISOString(), cwd: "/tmp" },
 				entries: [],
 			}),
-			onEntryAppended: undefined,
+			subscribeEntryAppended: () => () => {},
 		},
 		session: {
 			isStreaming: true,
@@ -127,8 +128,32 @@ function makeStreamingHostContext(): StreamingHostHarness {
 		ui: { requestRender: () => {} },
 		updatePendingMessagesDisplay: () => {},
 		showStatus: () => {},
-		collabHost: undefined,
 	} as unknown as InteractiveModeContext;
+	attachCollabCore(
+		ctx.session as unknown as Record<string, unknown>,
+		{
+			sessionId: "sess-1",
+			header: { type: "session", id: "sess-1", timestamp: new Date().toISOString(), cwd: "/tmp" },
+			history: { entries: [] },
+			state: { streaming: true, aborting: false, queuedMessageCount: 0 },
+		},
+		{
+			prompt: async text => {
+				prompts.push({ details: { from: "writer" }, options: { streamingBehavior: "steer", queueChipText: text } });
+				for (const waiter of promptWaiters.splice(0)) waiter(prompts[prompts.length - 1]!);
+			},
+			stateAfterPrompt: {
+				isStreaming: true,
+				isAborting: false,
+				queuedMessageCount: 1,
+				sessionName: "test",
+				participants: [
+					{ name: "host", role: "host" },
+					{ name: "writer", role: "guest" },
+				],
+			},
+		},
+	);
 	const nextPrompt = (): Promise<CapturedPrompt> => {
 		const { promise, resolve } = Promise.withResolvers<CapturedPrompt>();
 		promptWaiters.push(resolve);

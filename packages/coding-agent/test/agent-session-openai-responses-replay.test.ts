@@ -18,6 +18,7 @@ import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { SessionEntry, SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { loadSessionReadOnly } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 
@@ -570,14 +571,21 @@ describe("AgentSession OpenAI Responses replay boundaries", () => {
 		const closeSpy = vi.fn();
 		session.providerSessionState.set("openai-codex-responses", { close: closeSpy } satisfies ProviderSessionState);
 
-		const mutatedSessionManager = await SessionManager.open(sessionFile, tempDir);
-		mutatedSessionManager.appendMessage({
-			role: "user",
-			content: "Externally appended follow-up",
-			timestamp: Date.now() + 1,
-		});
-		await mutatedSessionManager.flush();
-		await mutatedSessionManager.close();
+		fs.appendFileSync(
+			sessionFile,
+			`${JSON.stringify({
+				type: "message",
+				id: Snowflake.next(),
+				parentId: reloadedSessionManager.getLeafId(),
+				timestamp: new Date().toISOString(),
+				message: {
+					role: "user",
+					content: "Externally appended follow-up",
+					timestamp: Date.now() + 1,
+				},
+			})}\n`,
+			"utf8",
+		);
 
 		await session.reload();
 
@@ -616,11 +624,22 @@ describe("AgentSession OpenAI Responses replay boundaries", () => {
 		const closeSpy = vi.fn();
 		session.providerSessionState.set("openai-codex-responses", { close: closeSpy } satisfies ProviderSessionState);
 
-		const mutatedSessionManager = await SessionManager.open(sessionFile, tempDir);
-		mutatedSessionManager.appendModelChange("openai/gpt-5-mini");
-		await mutatedSessionManager.flush();
-		expect(mutatedSessionManager.buildSessionContext().models.default).toBe("openai/gpt-5-mini");
-		await mutatedSessionManager.close();
+		fs.appendFileSync(
+			sessionFile,
+			`${JSON.stringify({
+				type: "model_change",
+				id: Snowflake.next(),
+				parentId: reloadedSessionManager.getLeafId(),
+				timestamp: new Date().toISOString(),
+				model: "openai/gpt-5-mini",
+				role: "default",
+			})}\n`,
+			"utf8",
+		);
+		expect((await loadSessionReadOnly(sessionFile)).entries.at(-1)).toMatchObject({
+			type: "model_change",
+			model: "openai/gpt-5-mini",
+		});
 
 		await session.reload();
 
@@ -648,11 +667,22 @@ describe("AgentSession OpenAI Responses replay boundaries", () => {
 		const closeSpy = vi.fn();
 		session.providerSessionState.set("openai-responses:openai", { close: closeSpy } satisfies ProviderSessionState);
 
-		const mutatedSessionManager = await SessionManager.open(sessionFile, tempDir);
-		mutatedSessionManager.appendModelChange("openai/gpt-5.4-mini");
-		await mutatedSessionManager.flush();
-		expect(mutatedSessionManager.buildSessionContext().models.default).toBe("openai/gpt-5.4-mini");
-		await mutatedSessionManager.close();
+		fs.appendFileSync(
+			sessionFile,
+			`${JSON.stringify({
+				type: "model_change",
+				id: Snowflake.next(),
+				parentId: reloadedSessionManager.getLeafId(),
+				timestamp: new Date().toISOString(),
+				model: "openai/gpt-5.4-mini",
+				role: "default",
+			})}\n`,
+			"utf8",
+		);
+		expect((await loadSessionReadOnly(sessionFile)).entries.at(-1)).toMatchObject({
+			type: "model_change",
+			model: "openai/gpt-5.4-mini",
+		});
 
 		await session.reload();
 

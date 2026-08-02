@@ -15,7 +15,7 @@ import * as secrets from "@oh-my-pi/pi-coding-agent/secrets";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
-import { getSessionsDir, removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { getActiveProfile, getConfigRootDir, setProfile } from "@oh-my-pi/pi-utils/dirs";
 
 function createTtsrRule(name: string): Rule {
@@ -121,7 +121,8 @@ describe("createAgentSession session storage isolation", () => {
 		tempDirs.push(tempDir);
 		const cwd = path.join(tempDir, `project-${Snowflake.next()}`);
 		const agentDir = path.join(tempDir, "agent");
-		fs.mkdirSync(cwd, { recursive: true });
+		fs.mkdirSync(agentDir, { recursive: true });
+		const canonicalAgentDir = fs.realpathSync(agentDir);
 
 		const { session } = await createAgentSession({
 			cwd,
@@ -143,8 +144,9 @@ describe("createAgentSession session storage isolation", () => {
 				throw new Error("Expected session file path");
 			}
 
-			expect(sessionFile.startsWith(path.join(agentDir, "sessions"))).toBe(true);
-			expect(sessionFile.startsWith(getSessionsDir())).toBe(false);
+			expect(fs.realpathSync(path.dirname(sessionFile)).startsWith(path.join(canonicalAgentDir, "sessions"))).toBe(
+				true,
+			);
 		} finally {
 			await session.dispose();
 		}

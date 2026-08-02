@@ -371,12 +371,13 @@ describe("AgentSession retry recovery", () => {
 	});
 
 	it("keeps recovered markers durable across session reload and still excludes them from model context", async () => {
-		const { sessionManager } = await runCredentialRecovery();
+		const { sessionManager, session } = await runCredentialRecovery();
 		const sessionFile = sessionManager.getSessionFile();
 		if (!sessionFile) {
 			throw new Error("Expected recovery run to persist a session file");
 		}
-
+		await session.dispose();
+		sessions.splice(sessions.indexOf(session), 1);
 		const reloadedManager = await SessionManager.open(sessionFile, path.join(tempDir.path(), "sessions"), undefined, {
 			suppressBreadcrumb: true,
 		});

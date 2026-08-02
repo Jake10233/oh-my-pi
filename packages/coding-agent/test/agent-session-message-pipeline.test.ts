@@ -955,8 +955,8 @@ describe("AgentSession message pipeline", () => {
 		const nextSessionManager = SessionManager.create(tempDir.path(), tempDir.join("sessions"));
 		const nextSessionFile = nextSessionManager.getSessionFile();
 		expect(nextSessionFile).toBeString();
-		await nextSessionManager.flush();
-
+		await nextSessionManager.ensureOnDisk();
+		await nextSessionManager.close();
 		const api = "test-injected-memory-switch-cache";
 		const contexts: Context[] = [];
 		let remembered = false;

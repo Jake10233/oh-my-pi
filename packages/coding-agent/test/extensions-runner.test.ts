@@ -13,6 +13,7 @@ import { discoverAndLoadExtensions, ExtensionRuntime } from "@oh-my-pi/pi-coding
 import {
 	EXTENSION_HANDLER_TIMEOUT_MS,
 	ExtensionRunner,
+	emitSessionShutdownEvent,
 	testSetExtensionHandlerTimeoutMs,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type {
@@ -24,6 +25,11 @@ import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/ex
 import { Type } from "@oh-my-pi/pi-coding-agent/extensibility/typebox";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	SessionPeerAttachError,
+	type SessionPeerAttachment,
+	type SessionPeerTransport,
+} from "@oh-my-pi/pi-coding-agent/session/session-peer-protocol";
 import { getProjectAgentDir, logger, TempDir } from "@oh-my-pi/pi-utils";
 
 describe("ExtensionRunner", () => {
@@ -97,6 +103,78 @@ describe("ExtensionRunner", () => {
 		);
 
 		expect(runner.createContext().localProtocolOptions).toBe(localProtocolOptions);
+	});
+	it("late-binds the live session peer action and isolates disposable attachments", () => {
+		const runner = new ExtensionRunner([], new ExtensionRuntime(), tempDir.path(), sessionManager, modelRegistry);
+		const beforeInitialize = runner.createContext();
+		const transport = {} as SessionPeerTransport;
+		const secondTransport = {} as SessionPeerTransport;
+		expect(() => beforeInitialize.attachSessionPeer(transport)).toThrow(SessionPeerAttachError);
+		const runnerWithoutCapability = new ExtensionRunner(
+			[],
+			new ExtensionRuntime(),
+			tempDir.path(),
+			sessionManager,
+			modelRegistry,
+		);
+		runnerWithoutCapability.initialize({} as never, {} as never);
+		expect(() => runnerWithoutCapability.createContext().attachSessionPeer(transport)).toThrow(
+			expect.objectContaining({ code: "capability_unavailable" }),
+		);
+		const attachments: SessionPeerAttachment[] = [];
+		const seenTransports: SessionPeerTransport[] = [];
+		runner.initialize(
+			{} as never,
+			{
+				getModel: () => undefined,
+				isIdle: () => true,
+				abort: () => {},
+				hasPendingMessages: () => false,
+				attachSessionPeer: (candidate: SessionPeerTransport) => {
+					let disposed = false;
+					const dispose = vi.fn(() => {
+						if (disposed) return;
+						disposed = true;
+					});
+					const attachment = { id: `attachment-${attachments.length + 1}`, dispose };
+					attachments.push(attachment);
+					seenTransports.push(candidate);
+					return attachment;
+				},
+				getSystemPrompt: () => [],
+			} as never,
+		);
+		const first = beforeInitialize.attachSessionPeer(transport);
+		const second = runner.createContext().attachSessionPeer(secondTransport);
+		expect(first.id).not.toBe(second.id);
+		expect(attachments).toHaveLength(2);
+		expect(seenTransports).toEqual([transport, secondTransport]);
+		first.dispose();
+		first.dispose();
+		second.dispose();
+		expect(attachments[0]?.dispose).toHaveBeenCalledTimes(2);
+		expect(attachments[1]?.dispose).toHaveBeenCalledTimes(1);
+	});
+	it("disposes peer attachments when shutdown has no handlers", async () => {
+		const runner = new ExtensionRunner([], new ExtensionRuntime(), tempDir.path(), sessionManager, modelRegistry);
+		const dispose = vi.fn();
+		runner.initialize({} as never, {
+			getModel: () => undefined,
+			isIdle: () => true,
+			abort: () => {},
+			hasPendingMessages: () => false,
+			shutdown: () => {},
+			getContextUsage: () => undefined,
+			compact: async () => {},
+			getSystemPrompt: () => [],
+			attachSessionPeer: () => ({ id: "shutdown-attachment", dispose }),
+		});
+		runner.createContext().attachSessionPeer({} as SessionPeerTransport);
+		expect(await emitSessionShutdownEvent(runner)).toBe(false);
+		expect(dispose).toHaveBeenCalledTimes(1);
+		expect(() => runner.createContext().attachSessionPeer({} as SessionPeerTransport)).toThrow(
+			expect.objectContaining({ code: "capability_unavailable" }),
+		);
 	});
 
 	describe("shortcut conflicts", () => {

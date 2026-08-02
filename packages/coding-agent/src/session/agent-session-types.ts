@@ -32,9 +32,12 @@ import type { ExtensionRunner } from "../extensibility/extensions";
 import type { ContextUsage } from "../extensibility/extensions/types";
 import type { Skill, SkillWarning } from "../extensibility/skills";
 import type { FileSlashCommand } from "../extensibility/slash-commands";
+import type { AgentLifecycleManager } from "../registry/agent-lifecycle";
+import type { AgentRef, AgentRegistry } from "../registry/agent-registry";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { ConfiguredThinkingLevel } from "../thinking";
 import type { XdevState } from "../tools/xdev";
+import type { EventBus } from "../utils/event-bus";
 import type { SessionManager } from "./session-manager";
 
 /** Maximum time the interactive shutdown path waits for Mnemopi consolidation. */
@@ -107,6 +110,14 @@ export interface InitialRetryFallbackState {
 export interface AgentSessionConfig {
 	agent: Agent;
 	sessionManager: SessionManager;
+	/** Shared per-session event bus used by peer/subagent projections. */
+	eventBus?: EventBus;
+	/** Registry containing this session's exact root and descendants. */
+	agentRegistry?: AgentRegistry;
+	/** Lifecycle controller for descendant chat/kill/revive operations. */
+	agentLifecycle?: AgentLifecycleManager;
+	/** Exact root ref captured during session registration. */
+	rootAgentRef?: AgentRef;
 	settings: Settings;
 	/** Whether the caller explicitly requested yolo/auto-approve behavior for this session. */
 	autoApprove?: boolean;

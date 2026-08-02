@@ -1083,22 +1083,39 @@ export class AcpAgent implements Agent {
 	}
 
 	async #forkManagedSession(params: ForkSessionRequest): Promise<ManagedSessionRecord> {
-		const sourcePath = await this.#resolveForkSourceSessionPath(params.sessionId);
-		const session = await this.#createSession(path.resolve(params.cwd));
+		const existing = this.#sessions.get(params.sessionId);
+		let record: ManagedSessionRecord;
+		if (existing) {
+			this.#assertMatchingCwd(existing.session, path.resolve(params.cwd));
+			if (isPromptTurnInFlight(existing.promptTurn)) {
+				throw new Error(`ACP session fork is unavailable while a prompt is in progress: ${params.sessionId}`);
+			}
+			record = existing;
+		} else {
+			const sourcePath = await this.#resolveForkSourceSessionPath(params.sessionId);
+			record = await this.#openStoredSession(sourcePath, params.cwd, params.mcpServers ?? [], params.sessionId);
+		}
+		const previousSessionId = record.session.sessionId;
 		try {
-			const success = await session.switchSession(sourcePath);
+			const success = await record.session.fork();
 			if (!success) {
 				throw new Error(`ACP session fork was cancelled: ${params.sessionId}`);
 			}
-			const forked = await session.fork();
-			if (!forked) {
-				throw new Error(`ACP session fork failed: ${params.sessionId}`);
-			}
 		} catch (error) {
-			await this.#disposeStandaloneSession(session);
+			if (!existing) {
+				await this.#closeManagedSession(previousSessionId, record);
+			}
 			throw error;
 		}
-		return await this.#registerPreparedSession(session, params.mcpServers ?? []);
+		// AgentSession.fork() performs the ownership-safe persist-and-switch on
+		// its existing manager. Keep the same managed record, but remap it to the
+		// newly-created journal instead of opening a second writer for the source.
+		this.#sessions.delete(previousSessionId);
+		record.session.setClientBridge(
+			createAcpClientBridge(this.#connection, record.session.sessionId, this.#clientCapabilities),
+		);
+		this.#sessions.set(record.session.sessionId, record);
+		return record;
 	}
 
 	async #openStoredSession(

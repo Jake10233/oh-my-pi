@@ -35,12 +35,16 @@ process.stdout.write(
 		supportsProtocolV2
 			? {
 					type: "ready",
-					protocolVersion: 1,
-					supportedProtocolVersions: [1, 2],
+					protocolVersion: 2,
 					maxFrameBytes: 1024 * 1024,
 					maxReassembledFrameBytes: 64 * 1024 * 1024,
 				}
-			: { type: "ready" },
+			: {
+					type: "ready",
+					protocolVersion: 2,
+					maxFrameBytes: 1024 * 1024,
+					maxReassembledFrameBytes: 64 * 1024 * 1024,
+				},
 	)}\n`,
 );
 
@@ -87,6 +91,7 @@ for await (const raw of console) {
 					id,
 					type: "response",
 					command: frame.type,
+					intentId: frame.intentId,
 					success: true,
 					data: { protocolVersion: 2 },
 				});
@@ -99,6 +104,7 @@ for await (const raw of console) {
 						id,
 						type: "response",
 						command: frame.type,
+						intentId: frame.intentId,
 						success: false,
 						error: "Cannot page messages while the session is changing",
 						code: "session_busy",
@@ -110,6 +116,7 @@ for await (const raw of console) {
 						id,
 						type: "response",
 						command: frame.type,
+						intentId: frame.intentId,
 						success: false,
 						error: "RPC message cursor is stale",
 						code: "stale_cursor",
@@ -121,6 +128,7 @@ for await (const raw of console) {
 					id,
 					type: "response",
 					command: frame.type,
+					intentId: frame.intentId,
 					success: true,
 					data: first
 						? {
@@ -143,6 +151,7 @@ for await (const raw of console) {
 					id,
 					type: "response",
 					command: frame.type,
+					intentId: frame.intentId,
 					success: true,
 					data: {
 						messages: [
@@ -166,6 +175,7 @@ for await (const raw of console) {
 					id,
 					type: "response",
 					command: frame.type,
+					intentId: frame.intentId,
 					success: true,
 					data,
 				});
@@ -176,6 +186,7 @@ for await (const raw of console) {
 				id,
 				type: "response",
 				command: frame.type,
+				intentId: frame.intentId,
 				success: true,
 				data: supportsProtocolV2 ? { payload: "😀".repeat(400_000) } : {},
 			});

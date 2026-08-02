@@ -1,4 +1,3 @@
-import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { prompt, Snowflake } from "@oh-my-pi/pi-utils";
@@ -29,12 +28,23 @@ function extractAssistantText(message: AssistantMessage | undefined): string {
 		.join("")
 		.trim();
 }
+const cleanedCloneManagers = new WeakSet<SessionManager>();
 
-async function removeCloneSession(cloneFile: string): Promise<void> {
-	await Promise.allSettled([
-		fs.rm(cloneFile, { force: true }),
-		fs.rm(cloneFile.slice(0, -6), { recursive: true, force: true }),
-	]);
+async function cleanupCloneSession(cloneManager: SessionManager, cloneFile: string): Promise<void> {
+	if (cleanedCloneManagers.has(cloneManager)) return;
+	cleanedCloneManagers.add(cloneManager);
+	try {
+		await cloneManager.close();
+	} catch {
+		// Keep the original fork/setup failure as the actionable error. If the
+		// manager still owns its lease, the guarded delete below will contend.
+	}
+	try {
+		await SessionManager.deletePersistedSession(cloneFile);
+	} catch {
+		// Cleanup is best effort and must never turn a setup failure into an
+		// unhandled rejection or delete a session that remains owned elsewhere.
+	}
 }
 
 export class TanCommandController {
@@ -93,10 +103,9 @@ export class TanCommandController {
 			getArtifactsDir: () => parentArtifactsDir,
 			getSessionId: () => parentLocalSessionId,
 		};
-		// Nest the clone inside the parent's artifact directory (like a subagent
-		// session) rather than as a top-level sibling, so it shares the parent's
-		// artifacts in place — no copy needed.
-		const sessionDir = parentFile.slice(0, -6);
+		// Child tan journals belong in the active session directory alongside the
+		// parent journal, not in a directory derived from the parent filename.
+		const sessionDir = this.ctx.sessionManager.getSessionDir();
 		const settings = createSubagentSettings(this.ctx.settings);
 		const customTools = mcpManager ? createMCPProxyTools(mcpManager) : undefined;
 		const enableLsp = this.ctx.settings.get("task.enableLsp") !== false;
@@ -104,28 +113,30 @@ export class TanCommandController {
 		const cloneId = `Tan-${Snowflake.next()}`;
 		const cloneFile = path.join(sessionDir, `${cloneId}.jsonl`);
 		const label = `/tan ${previewWork(trimmedWork)}`;
-
-		await this.ctx.sessionManager.ensureOnDisk();
+		let jobId = "";
+		let cloneManager: SessionManager | undefined;
 		await this.ctx.sessionManager.flush();
 
-		let jobId = "";
 		try {
-			const cloneManager = await SessionManager.forkFrom(parentFile, cwd, sessionDir, undefined, {
-				suppressBreadcrumb: true,
+			cloneManager = await this.ctx.sessionManager.persistCopy({
+				sessionDir,
 				sessionFile: cloneFile,
+				suppressBreadcrumb: true,
 			});
+			const managerForClone = cloneManager;
+			if (!managerForClone) throw new Error("Tan fork did not return a session manager");
 
 			jobId = manager.register(
 				"task",
 				label,
 				async ({ signal }) => {
-					if (signal.aborted) throw new Error("Aborted before execution");
-
 					let clone: AgentSession | undefined;
+					let setupComplete = false;
 					try {
+						if (signal.aborted) throw new Error("Aborted before execution");
 						const created = await sdk.createAgentSession({
 							cwd,
-							sessionManager: cloneManager,
+							sessionManager: managerForClone,
 							model,
 							thinkingLevel,
 							systemPrompt,
@@ -161,7 +172,7 @@ export class TanCommandController {
 						// its reminders would drag the tan back onto the parent's task.
 						// Clear runtime state and persist an empty edit so reloads agree.
 						clone.setTodoPhases([]);
-						cloneManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases: [] });
+						managerForClone.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases: [] });
 						const injectContextSwitch = () => {
 							clone?.agent.appendMessage({
 								role: "developer",
@@ -179,6 +190,7 @@ export class TanCommandController {
 								injectContextSwitch();
 							}
 						});
+						setupComplete = true;
 						try {
 							if (signal.aborted) {
 								abortClone();
@@ -196,27 +208,33 @@ export class TanCommandController {
 							signal.removeEventListener("abort", abortClone);
 						}
 					} finally {
-						// Keep the finished tan in the Agent Hub instead of unregistering it:
-						// flip the ref to parked BEFORE dispose so the sdk dispose wrapper
-						// skips its unregister, then null the disposed session so the hub
-						// treats it as a transcript-only parked agent. An aborted tan is
-						// terminal — let dispose unregister it.
-						if (clone) {
-							if (signal.aborted) {
-								agentRegistry.setStatus(cloneId, "aborted");
-								await clone.dispose();
-							} else {
-								agentRegistry.setStatus(cloneId, "parked");
-								await clone.dispose();
-								agentRegistry.detachSession(cloneId);
+						try {
+							// Keep the finished tan in the Agent Hub instead of unregistering it:
+							// flip the ref to parked BEFORE dispose so the sdk dispose wrapper
+							// skips its unregister, then null the disposed session so the hub
+							// treats it as a transcript-only parked agent. An aborted tan is
+							// terminal — let dispose unregister it.
+							if (clone) {
+								if (signal.aborted) {
+									agentRegistry.setStatus(cloneId, "aborted");
+									await clone.dispose();
+								} else {
+									agentRegistry.setStatus(cloneId, "parked");
+									await clone.dispose();
+									agentRegistry.detachSession(cloneId);
+								}
 							}
+						} catch {
+							// A setup failure remains the original error; disposal is best effort.
+						} finally {
+							if (!setupComplete) await cleanupCloneSession(managerForClone, cloneFile);
 						}
 					}
 				},
 				{ ownerId, agentId: cloneId },
 			);
 		} catch (error) {
-			if (cloneFile) await removeCloneSession(cloneFile);
+			if (cloneManager) await cleanupCloneSession(cloneManager, cloneFile);
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 			return;
 		}

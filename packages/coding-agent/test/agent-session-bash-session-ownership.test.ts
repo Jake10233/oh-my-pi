@@ -77,11 +77,11 @@ describe("AgentSession bash session ownership", () => {
 			hasHandlers: vi.fn((eventType: string) => eventType === "user_bash"),
 			emitUserBash,
 			emit: vi.fn().mockResolvedValue(undefined),
+			getRegisteredCommands: vi.fn(() => []),
 			emitBeforeAgentStart: vi.fn().mockResolvedValue(undefined),
 		} as unknown as ExtensionRunner;
 		return { completion, emitUserBash, extensionRunner };
 	}
-
 	async function seedPersistedSession(): Promise<string> {
 		await session.prompt("seed prompt");
 		await session.waitForIdle();

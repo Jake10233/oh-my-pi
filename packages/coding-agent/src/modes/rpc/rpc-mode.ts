@@ -10,10 +10,11 @@
  * - Events: AgentSessionEvent objects streamed as they occur
  * - Extension UI: Extension UI requests are emitted, client responds with extension_ui_response
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import { once } from "node:events";
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import { isZodSchema, zodToWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
-import { $env, isRecord, readLines, Snowflake } from "@oh-my-pi/pi-utils";
+import { $env, isRecord, Snowflake } from "@oh-my-pi/pi-utils";
 import { reset as resetCapabilities } from "../../capability";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
 import {
@@ -24,19 +25,27 @@ import {
 	getExtensionUISelectOptionLabel,
 } from "../../extensibility/extensions";
 import { buildSkillPromptMessage, parseSkillInvocation } from "../../extensibility/skills";
-import { loadSlashCommands } from "../../extensibility/slash-commands";
 import { type Theme, theme } from "../../modes/theme/theme";
 import type { AgentSession } from "../../session/agent-session";
 import { SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "../../session/messages";
-import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
-import { buildAvailableSlashCommands } from "../../slash-commands/available-commands";
+import { fingerprintIntentCommand } from "../../session/session-intent-ledger";
+import { runSessionTransitionPlan } from "../../session/session-manager";
+import type { SessionPeerUiBroker } from "../../session/session-peer-ui";
+import type { SlashCommandRuntime } from "../../slash-commands/types";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import type { EventBus } from "../../utils/event-bus";
 import { calculateTokensPerSecond } from "../../utils/token-rate";
 import { initializeExtensions } from "../runtime-init";
 import { isRpcHostToolResult, isRpcHostToolUpdate, RpcHostToolBridge } from "./host-tools";
 import { isRpcHostUriResult, RpcHostUriBridge } from "./host-uris";
-import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameEncoder } from "./rpc-frame";
+import { validateRpcCommand } from "./rpc-codec";
+import {
+	MAX_RPC_FRAME_BYTES,
+	MAX_RPC_REASSEMBLED_BYTES,
+	RpcFrameEncoder,
+	readBoundedRpcLines,
+	scanRpcJson,
+} from "./rpc-frame";
 import { claimRpcInput } from "./rpc-input";
 import { pageRpcMessages, RPC_MESSAGES_PAGE_BUSY_ERROR, RpcMessagesPageError } from "./rpc-messages";
 import { RpcSubagentRegistry, readRpcSubagentTranscript } from "./rpc-subagents";
@@ -52,6 +61,8 @@ import type {
 	RpcHostUriCancelRequest,
 	RpcHostUriRequest,
 	RpcHostUriResult,
+	RpcIntentId,
+	RpcMutatingCommandType,
 	RpcResponse,
 	RpcSessionState,
 	RpcSubagentSubscriptionLevel,
@@ -59,34 +70,6 @@ import type {
 
 // Re-export types for consumers
 export type * from "./rpc-types";
-
-export type PendingExtensionRequest = {
-	resolve: (response: RpcExtensionUIResponse) => void;
-	reject: (error: Error) => void;
-};
-
-/** Pending extension UI request map that can fail closed when the RPC client disconnects. */
-export class RpcPendingExtensionRequests extends Map<string, PendingExtensionRequest> {
-	#closedError: Error | undefined;
-
-	override set(id: string, request: PendingExtensionRequest): this {
-		if (this.#closedError) {
-			request.reject(this.#closedError);
-			return this;
-		}
-		return super.set(id, request);
-	}
-
-	/** Reject every active and future extension UI request. */
-	rejectAll(message: string): void {
-		if (!this.#closedError) this.#closedError = new Error(message);
-		const requests = Array.from(this.values());
-		this.clear();
-		for (const request of requests) {
-			request.reject(this.#closedError);
-		}
-	}
-}
 
 type RpcOutput = (
 	obj:
@@ -140,6 +123,7 @@ export async function tryRunRpcSkillCommand(
 
 export function reportLocalOnlyPromptResult(input: {
 	id: string | undefined;
+	intentId?: import("./rpc-types").RpcIntentId;
 	prompt: Promise<boolean>;
 	output: (obj: object) => void;
 	onError: (error: Error) => void;
@@ -151,7 +135,12 @@ export function reportLocalOnlyPromptResult(input: {
 			if (agentInvoked) return;
 			await input.waitForExtensionAgentMessageTasks?.();
 			if (!input.hasExtensionAgentMessageTask?.()) {
-				input.output({ type: "prompt_result", id: input.id, agentInvoked: false });
+				input.output({
+					type: "prompt_result",
+					id: input.id,
+					...(input.intentId ? { intentId: input.intentId } : {}),
+					agentInvoked: false,
+				});
 			}
 		})
 		.catch(error => {
@@ -233,6 +222,7 @@ export class RpcExtensionUserMessageTracker {
 
 export function watchAndReportLocalOnlyPromptResult(input: {
 	id: string | undefined;
+	intentId?: import("./rpc-types").RpcIntentId;
 	startPrompt: () => Promise<boolean>;
 	output: (obj: object) => void;
 	onError: (error: Error) => void;
@@ -241,6 +231,7 @@ export function watchAndReportLocalOnlyPromptResult(input: {
 	const trackedPrompt = input.extensionUserMessageTracker.watchPrompt(input.startPrompt);
 	reportLocalOnlyPromptResult({
 		id: input.id,
+		intentId: input.intentId,
 		prompt: trackedPrompt.prompt,
 		output: input.output,
 		onError: input.onError,
@@ -258,7 +249,7 @@ export interface RpcInputFrameDeps {
 	output: RpcOutput;
 	errorResponse: (id: string | undefined, command: string, message: string) => RpcResponse;
 	trackBackgroundTask?: (task: Promise<void>) => void;
-	pendingExtensionRequests: Map<string, PendingExtensionRequest>;
+	uiBroker: SessionPeerUiBroker;
 	onHostToolResult: (frame: RpcHostToolResult) => void;
 	onHostToolUpdate: (frame: RpcHostToolUpdate) => void;
 	onHostUriResult: (frame: RpcHostUriResult) => void;
@@ -271,18 +262,57 @@ export interface RpcInputFrameDeps {
  * confirmed, cancelled) are validated at the read site.
  */
 function isRpcExtensionUIResponse(value: unknown): value is RpcExtensionUIResponse {
-	if (!isRecord(value)) return false;
-	return value.type === "extension_ui_response" && typeof value.id === "string";
+	if (
+		!isRecord(value) ||
+		value.type !== "extension_ui_response" ||
+		typeof value.id !== "string" ||
+		value.id.length === 0
+	)
+		return false;
+	const keys = Object.keys(value);
+	if ("confirmed" in value)
+		return keys.every(key => ["type", "id", "confirmed"].includes(key)) && typeof value.confirmed === "boolean";
+	if ("value" in value)
+		return keys.every(key => ["type", "id", "value"].includes(key)) && typeof value.value === "string";
+	return (
+		keys.every(key => ["type", "id", "cancelled", "timedOut"].includes(key)) &&
+		value.cancelled === true &&
+		(value.timedOut === undefined || typeof value.timedOut === "boolean")
+	);
+}
+function isStrictControlFrame(value: unknown): boolean {
+	if (!isRecord(value) || typeof value.type !== "string") return false;
+	const allowed: Record<string, string[]> = {
+		extension_ui_response: ["type", "id", "value", "confirmed", "cancelled", "timedOut"],
+		host_tool_result: ["type", "id", "result", "isError"],
+		host_tool_update: ["type", "id", "partialResult"],
+		host_uri_result: ["type", "id", "result", "isError"],
+	};
+	const fields = allowed[value.type];
+	if (!fields) return true;
+	if (Object.keys(value).some(key => !fields.includes(key))) return false;
+	if (value.type === "extension_ui_response") return isRpcExtensionUIResponse(value);
+	return typeof value.id === "string" && value.id.length > 0;
 }
 
 /** Dispatch side-channel frames that must overtake the serialized command queue. */
 export function dispatchRpcControlFrame(parsed: unknown, deps: RpcInputFrameDeps): boolean {
 	if (isRpcExtensionUIResponse(parsed)) {
-		const pending = deps.pendingExtensionRequests.get(parsed.id);
-		if (pending) pending.resolve(parsed);
+		let value: unknown;
+		if ("confirmed" in parsed && typeof parsed.confirmed === "boolean") value = parsed.confirmed;
+		else if ("value" in parsed && typeof parsed.value === "string") value = parsed.value;
+		else if ("cancelled" in parsed && parsed.cancelled) value = { kind: "cancel" };
+		else return true;
+		deps.uiBroker.answerPeer({
+			responseId: parsed.id,
+			requestId: parsed.id,
+			peerId: "rpc-ui",
+			sessionId: deps.uiBroker.originSessionId,
+			generation: deps.uiBroker.generation,
+			value,
+		});
 		return true;
 	}
-
 	if (isRpcHostToolResult(parsed)) {
 		deps.onHostToolResult(parsed);
 		return true;
@@ -313,16 +343,32 @@ export function dispatchRpcControlFrame(parsed: unknown, deps: RpcInputFrameDeps
  * @returns `undefined` when the frame was routed to a side-channel handler
  *   (extension UI response, host tool/URI frames) or dispatched in the
  *   background (`bash`). Otherwise a promise that resolves once the response
- *   for the command has been emitted via `output`. Errors from `handleCommand`
- *   on non-`bash` commands propagate; the caller is expected to wrap them.
+ *   for the command has been emitted via `output`.
  */
 export function dispatchRpcInputFrame(parsed: unknown, deps: RpcInputFrameDeps): Promise<void> | undefined {
+	if (
+		isRecord(parsed) &&
+		["extension_ui_response", "host_tool_result", "host_tool_update", "host_uri_result"].includes(
+			String(parsed.type),
+		) &&
+		!isStrictControlFrame(parsed)
+	) {
+		deps.output(
+			deps.errorResponse(
+				typeof parsed.id === "string" ? parsed.id : undefined,
+				String(parsed.type),
+				"Invalid RPC request",
+			),
+		);
+		return Promise.resolve();
+	}
 	if (dispatchRpcControlFrame(parsed, deps)) return undefined;
-	// Regular RPC command. The transport contract states each remaining frame
-	// is an {@link RpcCommand}; `handleCommand`'s `default` arm surfaces
-	// unknown discriminants as an error response, so we do not shape-check
-	// the union here.
-	const command = parsed as RpcCommand;
+	const validation = validateRpcCommand(parsed);
+	if (!validation.ok) {
+		deps.output(deps.errorResponse(validation.id, validation.command ?? "", "Invalid RPC request"));
+		return Promise.resolve();
+	}
+	const command = validation.command;
 
 	// `bash` can run for a long time. Dispatch it in the background so a
 	// subsequent `abort_bash` frame can be read and handled without waiting
@@ -347,44 +393,132 @@ export function dispatchRpcInputFrame(parsed: unknown, deps: RpcInputFrameDeps):
 }
 
 /** Serializes ordinary RPC commands while allowing control frames to dispatch immediately. */
+export const RPC_SERIAL_QUEUE_LIMIT = 24;
+export const RPC_SERIAL_RETAINED_BYTES = 32 * 1024 * 1024;
+export const RPC_BACKGROUND_QUEUE_LIMIT = 8;
+export const RPC_BACKGROUND_RETAINED_BYTES = 64 * 1024 * 1024;
+export const RPC_AGGREGATE_QUEUE_LIMIT = 128;
+export const RPC_AGGREGATE_RETAINED_BYTES = 64 * 1024 * 1024;
 export class RpcInputDispatcher {
 	#tail: Promise<void> = Promise.resolve();
 	#tasks = new Set<Promise<void>>();
+	#serialCount = 0;
+	#serialBytes = 0;
+	#backgroundCount = 0;
+	#backgroundBytes = 0;
+	#aggregateCount = 0;
+	#aggregateBytes = 0;
 	readonly #deps: RpcInputFrameDeps;
 	readonly #afterSerialCommand: (() => Promise<void>) | undefined;
-
-	constructor(options: { deps: RpcInputFrameDeps; afterSerialCommand?: () => Promise<void> }) {
+	readonly #limits: {
+		serialCount: number;
+		serialBytes: number;
+		backgroundCount: number;
+		backgroundBytes: number;
+		aggregateCount: number;
+		aggregateBytes: number;
+	};
+	constructor(options: {
+		deps: RpcInputFrameDeps;
+		afterSerialCommand?: () => Promise<void>;
+		limits?: Partial<{
+			serialCount: number;
+			serialBytes: number;
+			backgroundCount: number;
+			backgroundBytes: number;
+			aggregateCount: number;
+			aggregateBytes: number;
+		}>;
+	}) {
 		this.#deps = options.deps;
 		this.#afterSerialCommand = options.afterSerialCommand;
+		this.#limits = {
+			serialCount: options.limits?.serialCount ?? RPC_SERIAL_QUEUE_LIMIT,
+			serialBytes: options.limits?.serialBytes ?? RPC_SERIAL_RETAINED_BYTES,
+			backgroundCount: options.limits?.backgroundCount ?? RPC_BACKGROUND_QUEUE_LIMIT,
+			backgroundBytes: options.limits?.backgroundBytes ?? RPC_BACKGROUND_RETAINED_BYTES,
+			aggregateCount: options.limits?.aggregateCount ?? RPC_AGGREGATE_QUEUE_LIMIT,
+			aggregateBytes: options.limits?.aggregateBytes ?? RPC_AGGREGATE_RETAINED_BYTES,
+		};
 	}
 
+	/** Accept a parsed input frame without blocking the stdin reader. */
 	/** Accept a parsed input frame without blocking the stdin reader. */
 	dispatch(parsed: unknown): void {
 		try {
 			if (dispatchRpcControlFrame(parsed, this.#deps)) return;
-
-			const command = parsed as RpcCommand;
-			if (command.type === "bash") {
-				dispatchRpcInputFrame(command, this.#deps);
+			if (!isRecord(parsed) || typeof parsed.type !== "string") {
+				this.#deps.output(
+					this.#deps.errorResponse(undefined, "parse", "Failed to parse command: Invalid RPC command"),
+				);
 				return;
 			}
-
-			const task = this.#tail.then(
-				() => this.#dispatchSerialCommand(command),
-				() => this.#dispatchSerialCommand(command),
-			);
+			const command = parsed as RpcCommand;
+			const bytes = Buffer.byteLength(JSON.stringify(parsed), "utf8");
+			const background = command.type === "bash";
+			const count = background ? this.#backgroundCount : this.#serialCount;
+			const retained = background ? this.#backgroundBytes : this.#serialBytes;
+			const limitCount = background ? this.#limits.backgroundCount : this.#limits.serialCount;
+			const limitBytes = background ? this.#limits.backgroundBytes : this.#limits.serialBytes;
+			if (
+				bytes > limitBytes ||
+				count >= limitCount ||
+				retained + bytes > limitBytes ||
+				this.#aggregateCount >= this.#limits.aggregateCount ||
+				this.#aggregateBytes + bytes > this.#limits.aggregateBytes
+			) {
+				this.#deps.output(this.#deps.errorResponse(command.id, command.type, "RPC input backpressure"));
+				return;
+			}
+			this.#aggregateCount++;
+			if (background) {
+				this.#backgroundCount++;
+				this.#backgroundBytes += bytes;
+				let backgroundTask: Promise<void> | undefined;
+				const task = (async () => {
+					try {
+						await dispatchRpcInputFrame(command, {
+							...this.#deps,
+							trackBackgroundTask: tracked => {
+								backgroundTask = tracked;
+								this.#deps.trackBackgroundTask?.(tracked);
+							},
+						});
+						if (backgroundTask) await backgroundTask;
+					} finally {
+						this.#backgroundCount--;
+						this.#backgroundBytes -= bytes;
+						this.#aggregateCount--;
+						this.#aggregateBytes -= bytes;
+					}
+				})();
+				this.#tasks.add(task);
+				void task.finally(() => this.#tasks.delete(task));
+				return;
+			}
+			this.#serialCount++;
+			this.#serialBytes += bytes;
+			const task = this.#tail
+				.then(
+					() => this.#dispatchSerialCommand(command),
+					() => this.#dispatchSerialCommand(command),
+				)
+				.finally(() => {
+					this.#serialCount--;
+					this.#serialBytes -= bytes;
+					this.#aggregateCount--;
+					this.#aggregateBytes -= bytes;
+				});
 			this.#tail = task.catch(() => {});
 			this.#tasks.add(task);
-			void task.finally(() => {
-				this.#tasks.delete(task);
-			});
+			void task.finally(() => this.#tasks.delete(task));
+			return;
 		} catch (err: unknown) {
 			const message = err instanceof Error ? err.message : String(err);
 			this.#deps.output(this.#deps.errorResponse(undefined, "parse", `Failed to parse command: ${message}`));
 		}
 	}
-
-	/** Await every accepted serial command, including commands queued before EOF. */
+	/** Await every accepted command, including queued commands before EOF. */
 	async drain(): Promise<void> {
 		while (this.#tasks.size > 0) {
 			await Promise.allSettled(Array.from(this.#tasks));
@@ -542,118 +676,58 @@ function isSubagentSubscriptionLevel(value: unknown): value is RpcSubagentSubscr
 }
 
 export function requestRpcEditor(
-	pendingRequests: Map<string, PendingExtensionRequest>,
+	broker: SessionPeerUiBroker,
 	output: RpcOutput,
 	title: string,
 	prefill?: string,
 	dialogOptions?: ExtensionUIDialogOptions,
 	editorOptions?: { promptStyle?: boolean },
 ): Promise<string | undefined> {
-	if (dialogOptions?.signal?.aborted) return Promise.resolve(undefined);
-
-	const id = Snowflake.next() as string;
-	const { promise, resolve, reject } = Promise.withResolvers<string | undefined>();
-	let settled = false;
-
-	const cleanup = () => {
-		dialogOptions?.signal?.removeEventListener("abort", onAbort);
-		pendingRequests.delete(id);
-	};
-	const finish = (value: string | undefined) => {
-		if (settled) return;
-		settled = true;
-		cleanup();
-		resolve(value);
-	};
-	const fail = (error: Error) => {
-		if (settled) return;
-		settled = true;
-		cleanup();
-		reject(error);
-	};
-	const onAbort = () => {
-		output({
-			type: "extension_ui_request",
-			id: Snowflake.next() as string,
-			method: "cancel",
-			targetId: id,
-		} as RpcExtensionUIRequest);
-		finish(undefined);
-	};
-
-	dialogOptions?.signal?.addEventListener("abort", onAbort, { once: true });
-	pendingRequests.set(id, {
-		resolve: response => {
-			if ("cancelled" in response && response.cancelled) {
-				finish(undefined);
-			} else if ("value" in response) {
-				finish(response.value);
-			} else {
-				finish(undefined);
-			}
-		},
-		reject: fail,
-	});
-	output({
-		type: "extension_ui_request",
-		id,
-		method: "editor",
-		title,
-		prefill,
-		promptStyle: editorOptions?.promptStyle,
-	} as RpcExtensionUIRequest);
-	return promise;
+	return requestRpcDialog(
+		broker,
+		output,
+		dialogOptions,
+		undefined,
+		{ method: "editor", title, prefill, promptStyle: editorOptions?.promptStyle },
+		response => parseValueDialogResponse(response, dialogOptions),
+	);
 }
 
-/** Sends an RPC extension dialog and cancels the remote presentation when its signal aborts. */
+/** Sends an RPC extension dialog through the shared UI broker. */
 export function requestRpcDialog<T>(
-	pendingRequests: Map<string, PendingExtensionRequest>,
-	output: RpcOutput,
+	broker: SessionPeerUiBroker,
+	_output: RpcOutput,
 	opts: ExtensionUIDialogOptions | undefined,
 	defaultValue: T,
 	request: Record<string, unknown>,
 	parseResponse: (response: RpcExtensionUIResponse) => T,
 ): Promise<T> {
-	if (opts?.signal?.aborted) return Promise.resolve(defaultValue);
-
-	const id = Snowflake.next() as string;
-	const { promise, resolve, reject } = Promise.withResolvers<T>();
-	let timeoutId: NodeJS.Timeout | undefined;
-
-	const cleanup = () => {
-		clearTimeout(timeoutId);
-		opts?.signal?.removeEventListener("abort", onAbort);
-		pendingRequests.delete(id);
-	};
-	const onAbort = () => {
-		output({
-			type: "extension_ui_request",
-			id: Snowflake.next() as string,
-			method: "cancel",
-			targetId: id,
-		} as RpcExtensionUIRequest);
-		cleanup();
-		resolve(defaultValue);
-	};
-	opts?.signal?.addEventListener("abort", onAbort, { once: true });
-
-	if (opts?.timeout !== undefined) {
-		timeoutId = setTimeout(() => {
-			opts.onTimeout?.();
-			cleanup();
-			resolve(defaultValue);
-		}, opts.timeout);
-	}
-
-	pendingRequests.set(id, {
-		resolve: response => {
-			cleanup();
-			resolve(parseResponse(response));
-		},
-		reject,
-	});
-	output({ type: "extension_ui_request", id, ...request } as RpcExtensionUIRequest);
-	return promise;
+	const method = request.method;
+	if (method !== "select" && method !== "editor" && method !== "input" && method !== "confirm")
+		return Promise.resolve(defaultValue);
+	const { method: _method, ...payload } = request;
+	return broker
+		.request(
+			{ method, payload },
+			{ signal: opts?.signal, deadline: opts?.timeout === undefined ? undefined : Date.now() + opts.timeout },
+		)
+		.then(outcome => {
+			if (outcome.reason !== "answered") {
+				if (outcome.reason === "deadline") opts?.onTimeout?.();
+				return defaultValue;
+			}
+			const response: RpcExtensionUIResponse =
+				method === "confirm" && typeof outcome.value === "boolean"
+					? {
+							type: "extension_ui_response",
+							id: outcome.responseId ?? outcome.requestId,
+							confirmed: outcome.value,
+						}
+					: typeof outcome.value === "string"
+						? { type: "extension_ui_response", id: outcome.responseId ?? outcome.requestId, value: outcome.value }
+						: { type: "extension_ui_response", id: outcome.responseId ?? outcome.requestId, cancelled: true };
+			return parseResponse(response);
+		});
 }
 /**
  * Run in RPC mode.
@@ -690,37 +764,48 @@ export async function runRpcMode(
 	writeFrames(
 		frameEncoder.encodeFrames({
 			type: "ready",
-			protocolVersion: 1,
-			supportedProtocolVersions: [1, 2],
+			protocolVersion: 2,
 			maxFrameBytes: MAX_RPC_FRAME_BYTES,
 			maxReassembledFrameBytes: MAX_RPC_REASSEMBLED_BYTES,
 		}),
 	);
 	const output = (obj: RpcResponse | RpcExtensionUIRequest | object) => {
 		writeFrames(frameEncoder.encodeFrames(obj));
-		if (isRecord(obj) && obj.type === "response" && obj.command === "negotiate_protocol" && obj.success === true)
-			frameEncoder.setProtocolVersion(2);
 	};
 	const emitRpcTitles = shouldEmitRpcTitles();
 
+	const intentContext = new AsyncLocalStorage<RpcIntentId | undefined>();
 	const success = <T extends RpcCommand["type"]>(
 		id: string | undefined,
 		command: T,
 		data?: object | null,
 	): RpcResponse => {
-		if (data === undefined) {
-			return { id, type: "response", command, success: true } as RpcResponse;
-		}
-		return { id, type: "response", command, success: true, data } as RpcResponse;
+		const activeIntentId = intentContext.getStore();
+		const base = {
+			id,
+			type: "response",
+			command,
+			success: true,
+			...(activeIntentId ? { intentId: activeIntentId } : {}),
+		};
+		return (data === undefined ? base : { ...base, data }) as RpcResponse;
 	};
 
 	const error = (id: string | undefined, command: string, message: string, code?: string): RpcResponse => {
-		return { id, type: "response", command, success: false, error: message, ...(code ? { code } : {}) };
+		const activeIntentId = intentContext.getStore();
+		return {
+			id,
+			type: "response",
+			command,
+			success: false,
+			...(activeIntentId ? { intentId: activeIntentId } : {}),
+			error: message,
+			...(code ? { code } : {}),
+		} as RpcResponse;
 	};
 
 	const extensionUserMessageTracker = new RpcExtensionUserMessageTracker();
-
-	const pendingExtensionRequests = new RpcPendingExtensionRequests();
+	const uiBroker = session.getOrCreateSessionPeerUiBroker();
 	const hostToolBridge = new RpcHostToolBridge(output);
 	const hostUriBridge = new RpcHostUriBridge(output);
 	const subagentRegistry = eventBus ? new RpcSubagentRegistry(eventBus, output) : undefined;
@@ -729,13 +814,29 @@ export async function runRpcMode(
 	const shutdownState = { requested: false };
 
 	/**
-	 * Extension UI context that uses the RPC protocol.
+	 * Extension UI context that uses the shared session broker and preserves
+	 * the established RPC extension_ui_request wire DTO.
 	 */
 	class RpcExtensionUIContext implements ExtensionUIContext {
+		readonly #unregister: () => void;
 		constructor(
-			private pendingRequests: Map<string, PendingExtensionRequest>,
+			private broker: SessionPeerUiBroker,
 			private output: (obj: RpcResponse | RpcExtensionUIRequest | object) => void,
-		) {}
+		) {
+			this.#unregister = this.broker.registerResponder({
+				peerId: "rpc-ui",
+				send: request =>
+					this.output({
+						type: "extension_ui_request",
+						id: request.id,
+						method: request.method,
+						...request.payload,
+					}),
+			});
+		}
+		dispose(): void {
+			this.#unregister();
+		}
 
 		select(
 			title: string,
@@ -743,7 +844,7 @@ export async function runRpcMode(
 			dialogOptions?: ExtensionUIDialogOptions,
 		): Promise<string | undefined> {
 			return requestRpcDialog(
-				this.pendingRequests,
+				this.broker,
 				this.output,
 				dialogOptions,
 				undefined,
@@ -759,7 +860,7 @@ export async function runRpcMode(
 
 		confirm(title: string, message: string, dialogOptions?: ExtensionUIDialogOptions): Promise<boolean> {
 			return requestRpcDialog(
-				this.pendingRequests,
+				this.broker,
 				this.output,
 				dialogOptions,
 				false,
@@ -781,7 +882,7 @@ export async function runRpcMode(
 			dialogOptions?: ExtensionUIDialogOptions,
 		): Promise<string | undefined> {
 			return requestRpcDialog(
-				this.pendingRequests,
+				this.broker,
 				this.output,
 				dialogOptions,
 				undefined,
@@ -887,7 +988,7 @@ export async function runRpcMode(
 			dialogOptions?: ExtensionUIDialogOptions,
 			editorOptions?: { promptStyle?: boolean },
 		): Promise<string | undefined> {
-			return requestRpcEditor(this.pendingRequests, this.output, title, prefill, dialogOptions, editorOptions);
+			return requestRpcEditor(this.broker, this.output, title, prefill, dialogOptions, editorOptions);
 		}
 
 		addAutocompleteProvider(): void {
@@ -928,7 +1029,7 @@ export async function runRpcMode(
 	// Wire up UI context for tool execution (ask tool, etc.) and extensions.
 	// A single shared instance routes all responses received on stdin to the
 	// correct waiting promise regardless of which code path created the request.
-	const rpcUiContext = new RpcExtensionUIContext(pendingExtensionRequests, output);
+	const rpcUiContext = new RpcExtensionUIContext(uiBroker, output);
 	setToolUIContext?.(rpcUiContext, true);
 
 	// Set up extensions with RPC-based UI context
@@ -947,21 +1048,31 @@ export async function runRpcMode(
 		},
 		uiContext: rpcUiContext,
 	});
-
-	// Output all agent events as JSON
-	session.subscribe(event => {
-		output(event);
-	});
-
-	const getAvailableCommands = async () => buildAvailableSlashCommands(session);
+	const { dispatchHeadlessCommand, preflightHeadlessCommand } = await import("../../slash-commands/headless-dispatch");
+	const commandCache = session.getAvailableCommandsCache();
+	let commandCatalog = commandCache.getCatalog().dispatchCatalog;
+	const getAvailableCommands = () => commandCache.getCatalog().publicCatalog;
 	const reloadPluginState = async () => {
 		const cwd = session.sessionManager.getCwd();
 		const projectPath = await resolveActiveProjectRegistryPath(cwd);
 		clearPluginRootsAndCaches(projectPath ? [projectPath] : undefined);
 		resetCapabilities();
 		await session.refreshSkills();
-		session.setSlashCommands(await loadSlashCommands({ cwd }));
+		await commandCache.refresh(cwd, commandCache.getSnapshot().generation + 1);
 		await emitAvailableCommandsUpdate();
+	};
+	const slashRuntime: SlashCommandRuntime = {
+		session,
+		sessionManager: session.sessionManager,
+		settings: session.settings,
+		cwd: session.sessionManager.getCwd(),
+		output: () => {},
+		refreshCommands: async () => {
+			await commandCache.refresh();
+		},
+		reloadPlugins: reloadPluginState,
+		notifyTitleChanged: async () => {},
+		notifyConfigChanged: async () => {},
 	};
 	const emitAvailableCommandsUpdate = async () => {
 		output({ type: "available_commands_update", commands: await getAvailableCommands() });
@@ -969,74 +1080,25 @@ export async function runRpcMode(
 	session.subscribeCommandMetadataChanged(() => {
 		void emitAvailableCommandsUpdate();
 	});
+	const unsubscribeCommandCache = commandCache.subscribeUpdated(snapshot => {
+		commandCatalog = snapshot.catalog.dispatchCatalog;
+		void emitAvailableCommandsUpdate();
+	});
 	await emitAvailableCommandsUpdate();
 
 	// Handle a single command
-	const handleCommand = async (command: RpcCommand): Promise<RpcResponse> => {
+	const executeRpcCommand = async (command: RpcCommand): Promise<RpcResponse> => {
 		const id = command.id;
-
 		switch (command.type) {
-			case "negotiate_protocol": {
-				if (command.protocolVersion !== 2)
-					return error(id, "negotiate_protocol", `Unsupported RPC protocol version: ${command.protocolVersion}`);
-				return success(id, "negotiate_protocol", { protocolVersion: 2 });
-			}
-
 			// =================================================================
 			// Prompting
 			// =================================================================
 
 			case "prompt": {
-				const skillResult = await tryRunRpcSkillCommand(session, command.message, command.streamingBehavior);
-				if (skillResult) {
-					return success(id, "prompt", skillResult);
-				}
-				const builtinResult = await executeAcpBuiltinSlashCommand(command.message, {
-					session,
-					sessionManager: session.sessionManager,
-					settings: session.settings,
-					cwd: session.sessionManager.getCwd(),
-					output: text => output({ type: "command_output", text }),
-					refreshCommands: emitAvailableCommandsUpdate,
-					reloadPlugins: reloadPluginState,
-					notifyTitleChanged: async () => {
-						output({ type: "session_info_update", title: session.sessionName, sessionId: session.sessionId });
-					},
-					notifyConfigChanged: async () => {
-						output({ type: "config_update", model: session.model, thinkingLevel: session.thinkingLevel });
-					},
-				});
-				if (builtinResult !== false) {
-					if ("prompt" in builtinResult) {
-						watchAndReportLocalOnlyPromptResult({
-							id,
-							startPrompt: () => session.prompt(builtinResult.prompt, { images: command.images }),
-							output,
-							onError: promptError => output(error(id, "prompt", promptError.message)),
-							extensionUserMessageTracker,
-						});
-						return success(id, "prompt");
-					}
-					return success(id, "prompt", { agentInvoked: false });
-				}
-
-				// Don't await - events will stream
-				// Extension commands are executed immediately, file prompt templates are expanded
-				// If streaming and streamingBehavior specified, queues via steer/followUp
-				watchAndReportLocalOnlyPromptResult({
-					id,
-					startPrompt: () =>
-						session.prompt(command.message, {
-							images: command.images,
-							streamingBehavior: command.streamingBehavior,
-						}),
-					output,
-					onError: promptError => output(error(id, "prompt", promptError.message)),
-					extensionUserMessageTracker,
-				});
+				// Exact-v2 prompt is always literal agent input; slash dispatch uses invoke_command.
+				await session.prompt(command.message, { images: command.images });
 				return success(id, "prompt");
 			}
-
 			case "steer": {
 				await session.steer(command.message, command.images);
 				return success(id, "steer");
@@ -1054,9 +1116,7 @@ export async function runRpcMode(
 
 			case "abort_and_prompt": {
 				await session.abort({ reason: USER_INTERRUPT_LABEL });
-				session
-					.prompt(command.message, { images: command.images })
-					.catch(e => output(error(id, "abort_and_prompt", e.message)));
+				await session.prompt(command.message, { images: command.images });
 				return success(id, "abort_and_prompt");
 			}
 
@@ -1071,6 +1131,64 @@ export async function runRpcMode(
 			// =================================================================
 			// State
 			// =================================================================
+
+			case "get_intent_status": {
+				const marker = await session.sessionIntentLedger.lookupWithRecovery(
+					command.originSessionId,
+					command.intentId,
+				);
+				const persistence =
+					session.sessionIntentLedger.persistence === "durable"
+						? "durable"
+						: session.sessionIntentLedger.persistence === "process_lifetime"
+							? "process"
+							: "unavailable";
+				return success(id, "get_intent_status", {
+					originSessionId: command.originSessionId,
+					intentId: command.intentId,
+					outcome: marker?.status ?? "unknown",
+					...(marker?.errorCode ? { errorCode: marker.errorCode } : {}),
+					persistence,
+					poisoned: marker?.poisoned === true || session.sessionIntentLedger.degraded,
+				});
+			}
+
+			case "get_capabilities": {
+				const persistence =
+					session.sessionIntentLedger.persistence === "durable"
+						? "durable"
+						: session.sessionIntentLedger.persistence === "process_lifetime"
+							? "process"
+							: "unavailable";
+				return success(id, "get_capabilities", {
+					protocolVersion: 2,
+					commands: [
+						"prompt",
+						"steer",
+						"follow_up",
+						"abort",
+						"abort_and_prompt",
+						"new_session",
+						"get_state",
+						"get_available_commands",
+						"get_intent_status",
+						"set_model",
+						"cycle_model",
+						"get_available_models",
+						"set_thinking_level",
+						"cycle_thinking_level",
+						"compact",
+						"bash",
+						"abort_bash",
+						"switch_session",
+						"branch",
+						"handoff",
+						"invoke_command",
+					],
+					extensionUi: true,
+					intentPersistence: persistence,
+				});
+			}
 
 			case "get_state": {
 				const state: RpcSessionState = {
@@ -1140,16 +1258,20 @@ export async function runRpcMode(
 			}
 
 			case "set_subagent_subscription": {
-				if (!subagentRegistry) {
-					return error(id, "set_subagent_subscription", "Subagent event bus is unavailable");
-				}
-				if (!isSubagentSubscriptionLevel(command.level)) {
+				if (!subagentRegistry)
+					return error(
+						id,
+						"set_subagent_subscription",
+						"Subagent event bus is unavailable",
+						"capability_unavailable",
+					);
+				if (!isSubagentSubscriptionLevel(command.level))
 					return error(
 						id,
 						"set_subagent_subscription",
 						`Invalid subagent subscription level: ${String(command.level)}`,
+						"invalid_request",
 					);
-				}
 				subagentRegistry.setSubscriptionLevel(command.level);
 				return success(id, "set_subagent_subscription", { level: subagentRegistry.getSubscriptionLevel() });
 			}
@@ -1182,19 +1304,8 @@ export async function runRpcMode(
 			// =================================================================
 
 			case "set_model": {
-				let models = session.getAvailableModels();
-				let model = models.find(m => m.provider === command.provider && m.id === command.modelId);
-				if (!model) {
-					// Model not in the current catalog. Wait for in-flight
-					// background discovery before declaring it missing: on cold
-					// start, discovery-backed providers (proxy / ollama / etc.)
-					// populate seconds after session ready. Models already in
-					// the bundled catalog skip this await entirely so the RPC
-					// queue is not stalled behind unrelated discovery.
-					await session.modelRegistry.awaitBackgroundRefresh();
-					models = session.getAvailableModels();
-					model = models.find(m => m.provider === command.provider && m.id === command.modelId);
-				}
+				const models = session.getAvailableModels();
+				const model = models.find(m => m.provider === command.provider && m.id === command.modelId);
 				if (!model) {
 					return error(id, "set_model", `Model not found: ${command.provider}/${command.modelId}`);
 				}
@@ -1211,9 +1322,12 @@ export async function runRpcMode(
 			}
 
 			case "get_available_models": {
-				await session.modelRegistry.awaitBackgroundRefresh();
-				const models = session.getAvailableModels();
-				return success(id, "get_available_models", { models });
+				const cached = (
+					session.modelRegistry as typeof session.modelRegistry & {
+						getCachedModelCatalog?: () => unknown;
+					}
+				).getCachedModelCatalog?.();
+				return success(id, "get_available_models", { models: cached ?? session.getAvailableModels() });
 			}
 
 			// =================================================================
@@ -1235,13 +1349,10 @@ export async function runRpcMode(
 
 			// =================================================================
 			// Queue Modes
-			// =================================================================
-
 			case "set_steering_mode": {
 				session.setSteeringMode(command.mode);
 				return success(id, "set_steering_mode");
 			}
-
 			case "set_follow_up_mode": {
 				session.setFollowUpMode(command.mode);
 				return success(id, "set_follow_up_mode");
@@ -1340,6 +1451,21 @@ export async function runRpcMode(
 				const result = await session.handoff(command.customInstructions);
 				return success(id, "handoff", result ? { savedPath: result.savedPath } : null);
 			}
+			case "invoke_command": {
+				const dispatched = await dispatchHeadlessCommand({
+					session,
+					runtime: slashRuntime,
+					catalog: commandCatalog,
+					commandCatalogId: command.commandCatalogId,
+					commandId: command.commandId,
+					arguments: command.arguments,
+				});
+				if (dispatched.rejected) return error(id, "invoke_command", dispatched.rejected, dispatched.rejected);
+				return success(id, "invoke_command", {
+					consumedLocally: dispatched.consumed,
+					agentInvoked: dispatched.agentInvoked,
+				});
+			}
 
 			// =================================================================
 			// Messages
@@ -1396,7 +1522,7 @@ export async function runRpcMode(
 				if (!knownProvider) {
 					return error(id, "login", `Unknown OAuth provider: ${command.providerId}`);
 				}
-				const uiCtx = new RpcExtensionUIContext(pendingExtensionRequests, output);
+				const uiCtx = new RpcExtensionUIContext(uiBroker, output);
 				// Track whether onAuth has fired. Providers that require interactive
 				// input before a browser URL cannot be satisfied headlessly; after
 				// onAuth, prompt input is the pasted OAuth code/redirect URL path.
@@ -1431,10 +1557,6 @@ export async function runRpcMode(
 							return (await uiCtx.input(prompt.message, prompt.placeholder, { timeout: 600_000 })) ?? "";
 						},
 					});
-					// Provider-scoped online refresh so the just-persisted credential
-					// re-runs discovery instead of reusing a fresh authoritative cache
-					// row (#5780).
-					await session.modelRegistry.refreshProvider(command.providerId, "online");
 					return success(id, "login", { providerId: command.providerId });
 				} catch (err: unknown) {
 					return error(id, "login", err instanceof Error ? err.message : String(err));
@@ -1446,6 +1568,105 @@ export async function runRpcMode(
 				return error(undefined, unknownCommand.type, `Unknown command: ${unknownCommand.type}`);
 			}
 		}
+	};
+
+	const mutationTypes: ReadonlySet<RpcMutatingCommandType> = new Set([
+		"prompt",
+		"steer",
+		"follow_up",
+		"abort",
+		"abort_and_prompt",
+		"new_session",
+		"set_fast_mode",
+		"set_todos",
+		"set_host_tools",
+		"set_host_uri_schemes",
+		"set_subagent_subscription",
+		"set_model",
+		"cycle_model",
+		"set_thinking_level",
+		"cycle_thinking_level",
+		"set_steering_mode",
+		"set_follow_up_mode",
+		"set_interrupt_mode",
+		"compact",
+		"set_auto_compaction",
+		"set_auto_retry",
+		"abort_retry",
+		"bash",
+		"abort_bash",
+		"export_html",
+		"switch_session",
+		"branch",
+		"set_session_name",
+		"handoff",
+		"login",
+		"invoke_command",
+	]);
+	const isRpcMutation = (
+		command: RpcCommand,
+	): command is Extract<RpcCommand, { intentId: RpcIntentId; type: RpcMutatingCommandType }> =>
+		mutationTypes.has(command.type as RpcMutatingCommandType);
+	const handleCommand = async (command: RpcCommand): Promise<RpcResponse> => {
+		if (!isRpcMutation(command)) return executeRpcCommand(command);
+		const intent = command.intentId;
+		let response: RpcResponse | undefined;
+		let planningCommand: unknown = command;
+		if (command.type === "invoke_command") {
+			const preflight = await preflightHeadlessCommand({
+				catalog: commandCatalog,
+				commandCatalogId: command.commandCatalogId,
+				commandId: command.commandId,
+				arguments: command.arguments,
+				cwd: session.sessionManager.getCwd(),
+			});
+			if (preflight.kind === "rejected")
+				return intentContext.run(intent, () =>
+					error(command.id, command.type, preflight.rejected, preflight.rejected),
+				);
+			if (preflight.kind === "move_session") planningCommand = { type: "move_session", cwd: preflight.cwd };
+		}
+		const transitionPlan = await session.sessionManager.prepareTransitionPlan(planningCommand);
+		const outcome = await runSessionTransitionPlan(transitionPlan, () =>
+			session.sessionIntentLedger.admit(
+				{
+					v: 1,
+					intentId: intent,
+					originSessionId: session.sessionId,
+					fingerprint: fingerprintIntentCommand(
+						command,
+						new Set(["id", "intentId", "requestId", "resumeCursor", "expectedRevision", "protocolVersion"]),
+					),
+					command: command.type,
+					...(transitionPlan?.targetSessionId ? { targetSessionId: transitionPlan.targetSessionId } : {}),
+					...(transitionPlan?.targetSessionPath ? { targetSessionPath: transitionPlan.targetSessionPath } : {}),
+				},
+				async () => {
+					response = await intentContext.run(intent, () => executeRpcCommand(command));
+					return response.success ? "applied" : "failed";
+				},
+			),
+		);
+		if (response && (outcome.status === "applied" || outcome.status === "failed")) return response;
+		if (!response && outcome.status === "applied")
+			return intentContext.run(intent, () =>
+				success(command.id, command.type, { deduplicated: true, status: outcome.status }),
+			);
+		if (outcome.status === "failed")
+			return intentContext.run(intent, () =>
+				error(command.id, command.type, outcome.errorCode ?? "RPC mutation failed", outcome.errorCode),
+			);
+		if (outcome.status === "unknown")
+			return intentContext.run(intent, () =>
+				error(command.id, command.type, "Mutation outcome is unknown", "unknown"),
+			);
+		if (outcome.status === "accepted")
+			return intentContext.run(intent, () =>
+				error(command.id, command.type, "Mutation is already in progress", "duplicate"),
+			);
+		return intentContext.run(intent, () =>
+			error(command.id, command.type, "Mutation outcome is unavailable", "unknown"),
+		);
 	};
 
 	// Deferred shutdown (pi.shutdown() from an extension) must not kill the
@@ -1470,7 +1691,7 @@ export async function runRpcMode(
 		output,
 		errorResponse: error,
 		trackBackgroundTask: task => shutdownCoordinator.track(task),
-		pendingExtensionRequests,
+		uiBroker,
 		onHostToolResult: frame => hostToolBridge.handleResult(frame),
 		onHostToolUpdate: frame => hostToolBridge.handleUpdate(frame),
 		onHostUriResult: frame => hostUriBridge.handleResult(frame),
@@ -1487,12 +1708,22 @@ export async function runRpcMode(
 	// line-by-line and parsed here (not via readJsonl) so a single malformed
 	// line is reported as an error frame and the loop keeps running instead of
 	// throwing out of the generator and killing the whole process (issue #5194).
-	const decoder = new TextDecoder();
-	for await (const line of readLines(input ?? Bun.stdin.stream())) {
-		const text = decoder.decode(line).trim();
+	for await (const line of readBoundedRpcLines(input ?? Bun.stdin.stream())) {
+		let text: string;
+		try {
+			text = new TextDecoder("utf-8", { fatal: true }).decode(line).trim();
+		} catch {
+			output(error(undefined, "parse", "Invalid UTF-8 RPC frame", "invalid_request"));
+			continue;
+		}
 		if (!text) continue;
+		if (line.byteLength > MAX_RPC_FRAME_BYTES) {
+			output(error(undefined, "parse", "RPC frame too large", "frame_too_large"));
+			continue;
+		}
 		let parsed: unknown;
 		try {
+			scanRpcJson(text);
 			parsed = JSON.parse(text);
 		} catch (e: unknown) {
 			const message = e instanceof Error ? e.message : String(e);
@@ -1504,10 +1735,12 @@ export async function runRpcMode(
 
 	// stdin closed — RPC client is gone. Fail pending side-channel requests
 	// first so active/queued commands can settle, then drain accepted work.
-	pendingExtensionRequests.rejectAll("RPC client disconnected before extension UI response completed");
+	rpcUiContext.dispose();
+	uiBroker.dispose();
 	hostToolBridge.close("RPC client disconnected before host tool execution completed");
 	hostUriBridge.clear("RPC client disconnected before host URI request completed");
 	await inputDispatcher.drain();
+	unsubscribeCommandCache();
 	await shutdownCoordinator.drain();
 	subagentRegistry?.dispose();
 	// Dispose the main session before exiting so the browser reaper and other

@@ -91,8 +91,9 @@ function createContext(overrides?: {
 }) {
 	const tempDir = TempDir.createSync("@omp-tan-controller-");
 	const parentFile = path.join(tempDir.path(), "parent.jsonl");
-	// The clone nests inside the parent's artifact directory, like a subagent.
-	const cloneFile = path.join(parentFile.slice(0, -6), "clone.jsonl");
+	// Tan journals live in the active session directory, alongside the parent
+	// journal; the parent journal's basename is not itself a directory.
+	const cloneFile = path.join(tempDir.path(), "clone.jsonl");
 	let capturedRun: CapturedJobRun | undefined;
 	let capturedOptions: AsyncJobRegisterOptions | undefined;
 	const sequence: string[] = [];
@@ -122,6 +123,7 @@ function createContext(overrides?: {
 	const parentArtifactsDir = parentFile.slice(0, -6);
 	const getArtifactsDir = vi.fn(() => parentArtifactsDir);
 	const getSessionId = vi.fn(() => "parent-local-session");
+	const persistCopy = vi.fn(async () => cloneManager);
 	const sessionManager = {
 		getSessionFile: vi.fn(() => parentFile),
 		getCwd: vi.fn(() => tempDir.path()),
@@ -130,10 +132,12 @@ function createContext(overrides?: {
 		getSessionId,
 		ensureOnDisk: vi.fn(async () => {}),
 		flush: vi.fn(async () => {}),
+		persistCopy,
 	} as unknown as InteractiveModeContext["sessionManager"];
 	const cloneManager = {
 		getSessionFile: vi.fn(() => cloneFile),
 		appendCustomEntry: vi.fn(),
+		close: vi.fn(async () => {}),
 	} as unknown as SessionManager;
 	const ctx = {
 		session,
@@ -150,6 +154,7 @@ function createContext(overrides?: {
 		parentArtifactsDir,
 		cloneFile,
 		cloneManager,
+		persistCopy,
 		ctx,
 		getArtifactsDir,
 		getSessionId,
@@ -171,23 +176,19 @@ describe("TanCommandController", () => {
 
 	it("rejects empty work before forking", async () => {
 		const harness = createContext();
-		const forkSpy = vi.spyOn(SessionManager, "forkFrom").mockResolvedValue(harness.cloneManager);
 		const controller = new TanCommandController(harness.ctx);
 
 		await controller.start("   ");
 
-		expect(forkSpy).not.toHaveBeenCalled();
 		expect(harness.ctx.showStatus).toHaveBeenCalledWith("Usage: /tan <work>");
 	});
 
 	it("dispatches without disturbing an in-flight turn while streaming", async () => {
 		const harness = createContext({ isStreaming: true });
-		const forkSpy = vi.spyOn(SessionManager, "forkFrom").mockResolvedValue(harness.cloneManager);
 		const controller = new TanCommandController(harness.ctx);
 
 		await controller.start("check something");
 
-		expect(forkSpy).toHaveBeenCalled();
 		expect(harness.ctx.showWarning).not.toHaveBeenCalled();
 		// The breadcrumb is queued for the next turn, not steered into the live one,
 		// and the live chat is left to the streaming renderer (no synchronous rebuild).
@@ -201,18 +202,15 @@ describe("TanCommandController", () => {
 
 	it("forks with breadcrumb suppression, registers under Main, and dispatches after receiving the job id", async () => {
 		const harness = createContext();
-		const forkSpy = vi.spyOn(SessionManager, "forkFrom").mockResolvedValue(harness.cloneManager);
 		const controller = new TanCommandController(harness.ctx);
 
 		await controller.start("write the release note");
 
-		expect(forkSpy).toHaveBeenCalledWith(
-			harness.parentFile,
-			harness.tempDir.path(),
-			harness.parentFile.slice(0, -6),
-			undefined,
-			{ suppressBreadcrumb: true, sessionFile: expect.stringMatching(/Tan-.+\.jsonl$/) },
-		);
+		expect(harness.persistCopy).toHaveBeenCalledWith({
+			sessionDir: harness.tempDir.path(),
+			sessionFile: expect.stringMatching(/\/Tan-.+\.jsonl$/),
+			suppressBreadcrumb: true,
+		});
 		expect(harness.register).toHaveBeenCalledWith("task", "/tan write the release note", expect.any(Function), {
 			ownerId: MAIN_AGENT_ID,
 			agentId: expect.stringMatching(/^Tan-/) as unknown as string,
@@ -236,7 +234,6 @@ describe("TanCommandController", () => {
 
 	it("keeps the dispatching session's local:// root after the interactive session switches", async () => {
 		const harness = createContext();
-		vi.spyOn(SessionManager, "forkFrom").mockResolvedValue(harness.cloneManager);
 		const { clone } = createCloneStub({ lastAssistantText: "done" });
 		let capturedOptions: CreateAgentSessionOptions | undefined;
 		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
@@ -262,7 +259,6 @@ describe("TanCommandController", () => {
 
 	it("aborts the cloned agent when the background job signal aborts", async () => {
 		const harness = createContext({ agentId: MAIN_AGENT_ID });
-		vi.spyOn(SessionManager, "forkFrom").mockResolvedValue(harness.cloneManager);
 		const promptStarted = Promise.withResolvers<void>();
 		const abortObserved = Promise.withResolvers<void>();
 		const { clone } = createCloneStub({
@@ -308,7 +304,6 @@ describe("TanCommandController", () => {
 
 	it("parents the tan clone to the spawning agent, not to the clone itself", async () => {
 		const harness = createContext({ agentId: "FocusedParent" });
-		vi.spyOn(SessionManager, "forkFrom").mockResolvedValue(harness.cloneManager);
 		const { clone } = createCloneStub();
 		const createAgentSessionSpy = vi
 			.spyOn(sdkModule, "createAgentSession")
@@ -332,7 +327,6 @@ describe("TanCommandController", () => {
 		// A parent that is itself a fork/tan caches under `agent.promptCacheKey`,
 		// not its own session id — the clone must read that exact shard.
 		const harness = createContext({ parentPromptCacheKey: "grandparent-cache-key" });
-		vi.spyOn(SessionManager, "forkFrom").mockResolvedValue(harness.cloneManager);
 		const { clone } = createCloneStub();
 		const createAgentSessionSpy = vi
 			.spyOn(sdkModule, "createAgentSession")
@@ -351,7 +345,6 @@ describe("TanCommandController", () => {
 
 	it("parks the finished tan in the registry so it stays visible in the Agent Hub", async () => {
 		const harness = createContext();
-		vi.spyOn(SessionManager, "forkFrom").mockResolvedValue(harness.cloneManager);
 		const appendSessionInit = vi.fn();
 		const { clone } = createCloneStub({ sessionManager: { appendSessionInit } });
 		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue({
@@ -388,7 +381,6 @@ describe("TanCommandController", () => {
 
 	it("isolates the fork: clears inherited todos, injects the fork notice, and re-injects after compaction", async () => {
 		const harness = createContext();
-		vi.spyOn(SessionManager, "forkFrom").mockResolvedValue(harness.cloneManager);
 		const compacted = Promise.withResolvers<void>();
 		const stub = createCloneStub({
 			prompt: async () => {
@@ -426,5 +418,25 @@ describe("TanCommandController", () => {
 		}
 		// The compaction listener is released once the tan finishes.
 		expect(stub.compactionListener).toBeUndefined();
+	});
+	it("releases the fork lease and uses guarded deletion when clone setup fails", async () => {
+		const harness = createContext();
+		const deleteSpy = vi
+			.spyOn(SessionManager, "deletePersistedSession")
+			.mockRejectedValue(new Error("conversation_in_use"));
+		const setupFailure = new Error("setup failed");
+		vi.spyOn(sdkModule, "createAgentSession").mockRejectedValue(setupFailure);
+		const controller = new TanCommandController(harness.ctx);
+
+		await controller.start("fail during setup");
+		const run = harness.capturedRun;
+		if (!run) throw new Error("run function was not captured");
+
+		await expect(
+			run({ jobId: "job-1", signal: new AbortController().signal, reportProgress: async () => {} }),
+		).rejects.toBe(setupFailure);
+
+		expect(harness.cloneManager.close).toHaveBeenCalledTimes(1);
+		expect(deleteSpy).toHaveBeenCalledWith(expect.stringMatching(/\/Tan-.+\.jsonl$/));
 	});
 });

@@ -342,7 +342,10 @@ export class IndexedSessionStorage implements SessionStorage {
 		}
 	}
 
-	openWriter(path: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }): SessionStorageWriter {
+	openWriter(
+		path: string,
+		options?: { flags?: "a" | "w"; onError?: (err: Error) => void; beforeEffect?: () => void },
+	): SessionStorageWriter {
 		const writer = new IndexedSessionStorageWriter(this, path, options);
 		this.#writers.add(writer);
 		return writer;
@@ -358,12 +361,18 @@ export class IndexedSessionStorage implements SessionStorage {
 		return mtimeMs;
 	}
 
-	_queueTruncate(path: string, mtimeMs: number, getError?: () => Error | undefined): Promise<void> {
+	_queueTruncate(
+		path: string,
+		mtimeMs: number,
+		getError?: () => Error | undefined,
+		beforeEffect?: () => void,
+	): Promise<void> {
 		return this.#enqueuePath(
 			path,
 			async () => {
 				const error = getError?.();
 				if (error) throw error;
+				beforeEffect?.();
 				await this.#backend.truncate(path, mtimeMs);
 			},
 			{ trackDrain: true },
@@ -378,12 +387,19 @@ export class IndexedSessionStorage implements SessionStorage {
 		return mtimeMs;
 	}
 
-	_queueAppend(path: string, line: string, mtimeMs: number, getError?: () => Error | undefined): Promise<void> {
+	_queueAppend(
+		path: string,
+		line: string,
+		mtimeMs: number,
+		getError?: () => Error | undefined,
+		beforeEffect?: () => void,
+	): Promise<void> {
 		return this.#enqueuePath(
 			path,
 			async () => {
 				const error = getError?.();
 				if (error) throw error;
+				beforeEffect?.();
 				await this.#backend.append(path, line, mtimeMs);
 			},
 			{ trackDrain: true },
@@ -420,6 +436,10 @@ export class IndexedSessionStorage implements SessionStorage {
 		const next = now > this.#nextMtimeMs ? now : this.#nextMtimeMs + 1;
 		this.#nextMtimeMs = next;
 		return next;
+	}
+
+	#awaitPath(path: string): Promise<void> {
+		return this.#pathPending.get(path) ?? RESOLVED;
 	}
 
 	#enqueuePath(path: string, task: () => Promise<void>, options: EnqueueOptions): Promise<void> {
@@ -463,10 +483,6 @@ export class IndexedSessionStorage implements SessionStorage {
 		}
 		return tracked;
 	}
-
-	#awaitPath(path: string): Promise<void> {
-		return this.#pathPending.get(path) ?? RESOLVED;
-	}
 }
 
 class IndexedSessionStorageWriter implements SessionStorageWriter {
@@ -474,20 +490,23 @@ class IndexedSessionStorageWriter implements SessionStorageWriter {
 	#path: string;
 	#closed = false;
 	#error: Error | undefined;
+
 	#onError: ((err: Error) => void) | undefined;
+	#beforeEffect: (() => void) | undefined;
 	#pendingChain: Promise<void> = Promise.resolve();
 
 	constructor(
 		storage: IndexedSessionStorage,
 		path: string,
-		options?: { flags?: "a" | "w"; onError?: (err: Error) => void },
+		options?: { flags?: "a" | "w"; onError?: (err: Error) => void; beforeEffect?: () => void },
 	) {
 		this.#storage = storage;
 		this.#path = path;
 		this.#onError = options?.onError;
+		this.#beforeEffect = options?.beforeEffect;
 		if ((options?.flags ?? "a") === "w") {
 			const mtimeMs = storage._truncateForWriter(path);
-			this.#trackPromise(storage._queueTruncate(path, mtimeMs, () => this.#error));
+			this.#trackPromise(storage._queueTruncate(path, mtimeMs, () => this.#error, this.#beforeEffect));
 		}
 	}
 
@@ -515,13 +534,21 @@ class IndexedSessionStorageWriter implements SessionStorageWriter {
 		if (this.#closed) throw new Error("Writer closed");
 		if (this.#error) throw this.#error;
 		const mtimeMs = this.#storage._appendForWriter(this.#path, line);
-		await this.#trackPromise(this.#storage._queueAppend(this.#path, line, mtimeMs, () => this.#error));
+		await this.#trackPromise(
+			this.#storage._queueAppend(this.#path, line, mtimeMs, () => this.#error, this.#beforeEffect),
+		);
 	}
 
 	async flush(): Promise<void> {
 		if (this.#error) throw this.#error;
 		await this.#pendingChain;
 		if (this.#error) throw this.#error;
+	}
+
+	async flushDurable(): Promise<"durable"> {
+		await this.flush();
+		await this.#storage.drain();
+		return "durable";
 	}
 
 	isOpen(): boolean {

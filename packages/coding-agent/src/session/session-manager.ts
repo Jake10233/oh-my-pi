@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type {
@@ -57,8 +58,26 @@ import {
 	type TtsrInjectionEntry,
 	type UsageStatistics,
 } from "./session-entries";
+import { isSessionInUseError } from "./session-errors";
+import {
+	currentSessionPeerIntent,
+	currentSessionPeerIntentLedger,
+	type IntentLookup,
+	type IntentOutcome,
+	SESSION_PEER_INTENT_CUSTOM_TYPE,
+	SessionIntentIndex,
+	SessionIntentLedger,
+	type SessionIntentLedgerOptions,
+	type SessionPeerIntentData,
+} from "./session-intent-ledger";
 import { findMostRecentSession, listAllSessions, listSessions, type SessionInfo } from "./session-listing";
-import { loadEntriesFromFile, readTitleSlotFromFile, resolveBlobRefsInEntries } from "./session-loader";
+import {
+	hasPoisonedSessionIntentMarkers,
+	loadEntriesFromFile,
+	loadSessionReadOnly,
+	readTitleSlotFromFile,
+	resolveBlobRefsInEntries,
+} from "./session-loader";
 import { generateId, migrateToCurrentVersion } from "./session-migrations";
 import {
 	computeDefaultSessionDir,
@@ -75,16 +94,31 @@ import {
 } from "./session-storage";
 import { type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
 import {
+	acquireSessionTreeCreationLease,
+	acquireSessionTreeLeases,
+	discoverSessionTreeJournalPaths,
+	type SessionTreeLeaseSet,
+	sessionTreeRootForPath,
+} from "./session-tree-leases";
+import {
 	additionalWorkspaceDirectories,
 	normalizeSessionWorkspace,
 	normalizeWorkspaceDirectory,
 } from "./session-workspace";
+import { canonicalSessionIdentity, SessionWriterLease } from "./session-writer-lease";
 
 const JSONL_SUFFIX_LENGTH = ".jsonl".length;
 const DRAFT_ONLY_SESSION_MARKER = ".draft-only-session";
 
 function mintSessionId(): string {
 	return Bun.randomUUIDv7();
+}
+
+export interface SessionTransitionPlan {
+	targetSessionId: string;
+	targetSessionPath?: string;
+	targetLease?: SessionWriterLease;
+	consumed?: boolean;
 }
 
 function nowIso(): string {
@@ -97,6 +131,43 @@ function fileSafeTimestamp(iso: string): string {
 
 function artifactsDirectoryFor(sessionFile: string | undefined): string | null {
 	return sessionFile ? sessionFile.slice(0, -JSONL_SUFFIX_LENGTH) : null;
+}
+async function copyForkArtifacts(
+	storage: SessionStorage,
+	sourceSessionFile: string,
+	destinationSessionFile: string,
+	treeLeases: SessionTreeLeaseSet,
+): Promise<void> {
+	if (storage instanceof MemorySessionStorage) return;
+	const sourceArtifacts = artifactsDirectoryFor(sourceSessionFile);
+	const destinationArtifacts = artifactsDirectoryFor(destinationSessionFile);
+	if (!sourceArtifacts || !destinationArtifacts) return;
+	let sourceStat: fs.Stats;
+	try {
+		sourceStat = await fs.promises.stat(sourceArtifacts);
+	} catch (error) {
+		if (isEnoent(error)) return;
+		throw error;
+	}
+	if (!sourceStat.isDirectory()) return;
+	const sourceManifest = discoverSessionTreeJournalPaths(sourceSessionFile)
+		.map(journal => path.resolve(journal))
+		.sort();
+	for (const journal of sourceManifest) treeLeases.assertOwned(journal);
+	await fs.promises.cp(sourceArtifacts, destinationArtifacts, {
+		recursive: true,
+		filter: source => !source.endsWith(".jsonl") || sourceManifest.includes(path.resolve(source)),
+	});
+	const currentManifest = discoverSessionTreeJournalPaths(sourceSessionFile)
+		.map(journal => path.resolve(journal))
+		.sort();
+	if (
+		currentManifest.length !== sourceManifest.length ||
+		currentManifest.some((entry, index) => entry !== sourceManifest[index])
+	) {
+		throw new Error("Session artifact tree changed during fork copy");
+	}
+	for (const journal of discoverSessionTreeJournalPaths(destinationSessionFile)) treeLeases.assertOwned(journal);
 }
 
 /**
@@ -290,6 +361,42 @@ class SessionEntryIndex {
 		branch.reverse();
 		return branch;
 	}
+	boundedPathPage(
+		beforeEntryId: string | undefined,
+		limit: number,
+	): {
+		entries: SessionEntry[];
+		nextBeforeEntryId?: string;
+		visitCapTruncated: boolean;
+	} {
+		let cursor = this.leafEntry();
+		if (beforeEntryId) {
+			let probe = cursor;
+			let found = false;
+			for (let visits = 0; probe && visits < 8192; visits++) {
+				if (probe.id === beforeEntryId) {
+					found = true;
+					cursor = probe.parentId ? this.#entriesById.get(probe.parentId) : undefined;
+					break;
+				}
+				probe = probe.parentId ? this.#entriesById.get(probe.parentId) : undefined;
+			}
+			if (!found) throw new Error(`Invalid active-branch cursor: ${beforeEntryId}`);
+		}
+		const collected: SessionEntry[] = [];
+		let visits = 0;
+		while (cursor && visits < 8192 && collected.length < limit) {
+			visits++;
+			if (!beforeEntryId || cursor.id !== beforeEntryId) collected.push(cursor);
+			cursor = cursor.parentId ? this.#entriesById.get(cursor.parentId) : undefined;
+		}
+		const entries = collected.reverse();
+		return {
+			entries,
+			nextBeforeEntryId: entries.length > 0 && cursor ? entries[0]?.id : undefined,
+			visitCapTruncated: visits >= 8192 && !!cursor,
+		};
+	}
 
 	tree(entries: readonly SessionEntry[]): SessionTreeNode[] {
 		const nodes = new Map<string, SessionTreeNode>();
@@ -353,15 +460,19 @@ interface SessionManagerStateSnapshot {
 	sessionDir: string;
 	sessionId: string;
 	sessionName: string | undefined;
-	titleSource: SessionTitleSource | undefined;
 	sessionFile: string | undefined;
+	titleSource: SessionTitleSource | undefined;
+	publicSessionFile: string | undefined;
 	titleUpdatedAt: string;
 	hasTitleSlot: boolean;
+	consumed?: boolean;
 	onDisk: boolean;
 	needsRewrite: boolean;
 	draftOnlySessionCleanupArmed: boolean;
 	header: SessionHeader;
 	entries: SessionEntry[];
+	writerLease?: SessionWriterLease;
+	activeWriterLease?: SessionWriterLease;
 }
 
 interface DiskQueueOptions {
@@ -397,6 +508,21 @@ export class SessionPersistenceIndeterminateError extends AggregateError {
 		this.recoveryErrors = [...recoveryErrors];
 	}
 }
+const transitionPlanContext = new AsyncLocalStorage<SessionTransitionPlan>();
+export async function runSessionTransitionPlan<T>(
+	plan: SessionTransitionPlan | undefined,
+	effect: () => T | Promise<T>,
+): Promise<T> {
+	if (!plan) return await effect();
+	try {
+		return await transitionPlanContext.run(plan, effect);
+	} finally {
+		if (!plan.consumed) plan.targetLease?.release();
+	}
+}
+function currentSessionTransitionPlan(): SessionTransitionPlan | undefined {
+	return transitionPlanContext.getStore();
+}
 
 /**
  * Stores and navigates an append-only conversation journal.
@@ -423,12 +549,24 @@ export class SessionManager {
 	#sessionId = "";
 	#sessionName: string | undefined;
 	#titleSource: SessionTitleSource | undefined;
+	#writerLease?: SessionWriterLease;
+	#deferredTransitionLease?: SessionWriterLease;
+	/** Opaque rollback retains and prepared target handles owned by this manager. */
+	#retainedSnapshots = new Set<SessionManagerStateSnapshot>();
+	#treeLeaseSets = new Set<SessionTreeLeaseSet>();
+	#preparedTransitionLeases = new Set<SessionWriterLease>();
+	#preparedCreationLeases = new Map<SessionWriterLease, SessionWriterLease>();
+	#closing = false;
+	#lifecycleEpoch = 0;
 	#sessionFile: string | undefined;
+	/** Caller-facing spelling; #sessionFile is always the canonical I/O path. */
+	#publicSessionFile: string | undefined;
 	#header!: SessionHeader;
 	#titleUpdatedAt = "";
 	#hasTitleSlot = true;
 	#entries: SessionEntry[] = [];
 	#index = new SessionEntryIndex();
+	#intentIndex = new SessionIntentIndex();
 
 	/** File reflects all current entries; appends can go incrementally. */
 	#fileIsCurrent = false;
@@ -444,10 +582,21 @@ export class SessionManager {
 	#draftOnlySessionCleanupArmed = false;
 
 	/**
-	 * Collab replication tap: invoked for every appended entry with the
-	 * in-memory (pre-blob-externalization) entry, so inline images survive.
+	 * Entry observers are snapshotted before each notification so mutations during
+	 * delivery take effect on the next entry.
 	 */
-	onEntryAppended?: (entry: SessionEntry) => void;
+	#entryAppendedListeners = new Set<(entry: SessionEntry) => void>();
+
+	/**
+	 * Subscribe to durable entry notifications. The returned function is
+	 * idempotent and removes only this listener.
+	 */
+	subscribeEntryAppended(listener: (entry: SessionEntry) => void): () => void {
+		this.#entryAppendedListeners.add(listener);
+		return () => {
+			this.#entryAppendedListeners.delete(listener);
+		};
+	}
 
 	#turnBudgetTotal: number | null = null;
 	#turnBudgetHard = false;
@@ -505,6 +654,145 @@ export class SessionManager {
 
 		if (persist && sessionDir) this.#storage.ensureDirSync(sessionDir);
 	}
+	#assertWriterLease(sessionFile = this.#sessionFile): void {
+		if (!this.#persist || !sessionFile) return;
+		if (!this.#writerLease?.isFor(sessionFile)) {
+			throw new Error(`Session manager has no writer lease for ${sessionFile}`);
+		}
+		this.#writerLease.assertWritable();
+	}
+	#assertTransitionEpoch(epoch: number): void {
+		if (this.#closing || epoch !== this.#lifecycleEpoch) throw new Error("Session manager transition invalidated");
+	}
+	async #trackPreparedLease(lease: SessionWriterLease | undefined): Promise<SessionWriterLease | undefined> {
+		if (!lease) return undefined;
+		try {
+			this.#preparedTransitionLeases.add(lease);
+			if (!fs.existsSync(lease.canonicalPath)) {
+				const root = sessionTreeRootForPath(lease.canonicalPath);
+				if (path.resolve(root) !== path.resolve(lease.canonicalPath)) {
+					const deadline = Date.now() + 15_000;
+					for (;;) {
+						if (!this.#preparedTransitionLeases.has(lease) || !lease.writable) {
+							throw new Error("Session manager transition invalidated");
+						}
+						try {
+							const guard = acquireSessionTreeCreationLease(root);
+							if (!this.#preparedTransitionLeases.has(lease) || !lease.writable) {
+								guard.release();
+								throw new Error("Session manager transition invalidated");
+							}
+							this.#preparedCreationLeases.set(lease, guard);
+							break;
+						} catch (error) {
+							if (!isSessionInUseError(error) || Date.now() >= deadline) throw error;
+							await Bun.sleep(10);
+						}
+					}
+				}
+			}
+			return lease;
+		} catch (error) {
+			this.#preparedTransitionLeases.delete(lease);
+			lease.release();
+			throw error;
+		}
+	}
+
+	#untrackPreparedLease(lease: SessionWriterLease | undefined): void {
+		if (!lease) return;
+		this.#preparedTransitionLeases.delete(lease);
+		this.#preparedCreationLeases.get(lease)?.release();
+		this.#preparedCreationLeases.delete(lease);
+	}
+
+	async prepareTransitionPlan(command: unknown): Promise<SessionTransitionPlan | undefined> {
+		const c = command as Record<string, unknown>;
+		if (c.type === "switch_session" && typeof c.sessionPath === "string") {
+			const targetPath = path.resolve(c.sessionPath);
+			const same = this.#sessionFile && path.resolve(this.#sessionFile) === targetPath;
+			const lease = same ? undefined : await this.#trackPreparedLease(SessionWriterLease.acquire(targetPath));
+			try {
+				const canonicalTargetPath = lease?.canonicalPath ?? targetPath;
+				const entries = await loadEntriesFromFile(canonicalTargetPath, this.#storage);
+				const header = entries[0] as SessionHeader | undefined;
+				if (header?.type !== "session") throw new Error("Invalid target session");
+				return { targetSessionId: header.id, targetSessionPath: canonicalTargetPath, targetLease: lease };
+			} catch (error) {
+				this.#untrackPreparedLease(lease);
+				lease?.release();
+				throw error;
+			}
+		}
+		if (c.type === "move_session") {
+			if (!this.#sessionFile) return undefined;
+			const targetDir =
+				typeof c.targetSessionDir === "string"
+					? path.resolve(c.targetSessionDir)
+					: computeDefaultSessionDir(
+							path.resolve(String(c.cwd ?? this.#cwd)),
+							this.#storage,
+							resolveManagedSessionRoot(this.#sessionDir, this.#cwd) ?? undefined,
+						);
+			const targetPath = path.join(targetDir, path.basename(this.#sessionFile));
+			const same = path.resolve(targetPath) === path.resolve(this.#sessionFile);
+			const targetLease = same ? undefined : await this.#trackPreparedLease(SessionWriterLease.acquire(targetPath));
+			return {
+				targetSessionId: this.#sessionId,
+				targetSessionPath: targetLease?.canonicalPath ?? targetPath,
+				targetLease,
+			};
+		}
+		if (c.type === "branch") {
+			const entry = typeof c.entryId === "string" ? this.#index.get(c.entryId) : undefined;
+			if (entry?.type !== "message" || entry.message.role !== "user") throw new Error("Invalid branch entry");
+			const targetSessionId = mintSessionId();
+			const timestamp = nowIso();
+			const targetSessionPath = path.join(
+				this.#sessionDir,
+				`${fileSafeTimestamp(timestamp)}_${targetSessionId}.jsonl`,
+			);
+			const targetLease = await this.#trackPreparedLease(SessionWriterLease.acquire(targetSessionPath));
+			if (!targetLease) throw new Error("Transition target has no writer lease");
+			return { targetSessionId, targetSessionPath: targetLease.canonicalPath, targetLease };
+		}
+		if (c.type === "new_session" || c.type === "handoff" || c.type === "fork") {
+			const targetSessionId = mintSessionId();
+			const timestamp = nowIso();
+			const targetSessionPath = path.join(
+				this.#sessionDir,
+				`${fileSafeTimestamp(timestamp)}_${targetSessionId}.jsonl`,
+			);
+			const targetLease = await this.#trackPreparedLease(SessionWriterLease.acquire(targetSessionPath));
+			if (!targetLease) throw new Error("Transition target has no writer lease");
+			return { targetSessionId, targetSessionPath: targetLease.canonicalPath, targetLease };
+		}
+		return undefined;
+	}
+
+	async #prepareAmbientTransitionIntent(target: SessionManager = this): Promise<IntentOutcome | undefined> {
+		const input = currentSessionPeerIntent();
+		const ledger = currentSessionPeerIntentLedger();
+		if (!input || !ledger) return undefined;
+		const outcome = await ledger.prepareTarget(
+			input,
+			data => target.appendSessionPeerIntent(data),
+			() => target.flushDurable(),
+		);
+		if (outcome.status !== "accepted") {
+			throw new Error(`Session transition intent was not durably accepted (${outcome.errorCode ?? "persistence"})`);
+		}
+		return outcome;
+	}
+	async #completeAmbientTransitionIntent(status: "applied" | "failed" = "applied"): Promise<void> {
+		const input = currentSessionPeerIntent();
+		const ledger = currentSessionPeerIntentLedger();
+		if (!input || !ledger) return;
+		const outcome = await ledger.recordTerminal(input, status);
+		if (outcome.status === "unknown") throw new Error(`Session transition intent terminal marker was not durable`);
+		this.#deferredTransitionLease?.release();
+		this.#deferredTransitionLease = undefined;
+	}
 
 	#rememberBreadcrumb(cwd: string, sessionFile: string, fresh = false): void {
 		this.#breadcrumbFresh = fresh;
@@ -517,7 +805,7 @@ export class SessionManager {
 	 */
 	#materializeBreadcrumb(): void {
 		if (!this.#breadcrumbFresh || !this.#sessionFile) return;
-		this.#rememberBreadcrumb(this.#cwd, this.#sessionFile, false);
+		this.#rememberBreadcrumb(this.#cwd, this.#publicSessionFile ?? this.#sessionFile, false);
 	}
 
 	#clearDiskError(): void {
@@ -571,15 +859,21 @@ export class SessionManager {
 	}
 
 	async #drainAndCloseWriter(): Promise<void> {
+		// A synchronous append may open a replacement writer while an in-flight
+		// close is awaiting the backend's close operation. Drain until no writer
+		// remains; never clear a newly opened handle without closing it.
 		try {
-			await this.#scheduleDiskWork(
-				async () => {
-					await this.#closeWriterHandle();
-				},
-				{ ignorePriorError: true, ignoreEpoch: true },
-			);
+			for (;;) {
+				if (!this.#writer) break;
+				await this.#scheduleDiskWork(
+					async () => {
+						await this.#closeWriterHandle();
+					},
+					{ ignorePriorError: true, ignoreEpoch: true },
+				);
+				if (!this.#writer) break;
+			}
 		} finally {
-			this.#writer = undefined;
 			this.#diskTail = Promise.resolve();
 		}
 	}
@@ -754,7 +1048,7 @@ export class SessionManager {
 	 */
 	#rewriteSynchronously(): void {
 		if (!this.#persist || !this.#sessionFile || !this.#shouldHaveSessionFile()) return;
-
+		this.#assertWriterLease();
 		try {
 			const body = this.#fileBody();
 			this.#diskEpoch++;
@@ -807,6 +1101,7 @@ export class SessionManager {
 	 * their post-publish state updates.
 	 */
 	async #runFencedAtomicRewrite(epoch: number): Promise<boolean> {
+		this.#assertWriterLease();
 		this.#atomicRewriteFenceEpoch = epoch;
 		try {
 			do {
@@ -831,8 +1126,10 @@ export class SessionManager {
 			if (this.#atomicRewriteFenceEpoch === epoch) this.#atomicRewriteFenceEpoch = null;
 		}
 	}
-
 	#appendToSessionFile(entry: SessionEntry): void {
+		if (this.#closing && !this.#writerLease?.writable) return;
+		if (!this.#persist || !this.#sessionFile) return;
+		this.#assertWriterLease();
 		if (!this.#persist || !this.#sessionFile) return;
 		if (this.#atomicEntryBatch) {
 			this.#fileIsCurrent = false;
@@ -926,20 +1223,34 @@ export class SessionManager {
 	}
 
 	#notifyEntryAppended(entry: SessionEntry): void {
-		const callback = this.onEntryAppended;
-		if (callback) {
+		for (const listener of [...this.#entryAppendedListeners]) {
 			try {
-				callback(entry);
+				const result: unknown = Reflect.apply(listener, undefined, [entry]);
+				if (
+					result !== null &&
+					(typeof result === "object" || typeof result === "function") &&
+					"then" in result &&
+					typeof result.then === "function"
+				) {
+					Promise.resolve(result).catch(error => {
+						logger.warn("session entry observer rejected", { error: String(error) });
+					});
+				}
 			} catch (err) {
-				logger.warn("collab entry hook failed", { error: String(err) });
+				logger.warn("session entry observer threw", { error: String(err) });
 			}
 		}
 	}
 
-	#resetToNewSession(options?: NewSessionOptions, forcedSessionFile?: string): string | undefined {
+	#resetToNewSession(
+		options?: NewSessionOptions,
+		forcedSessionFile?: string,
+		forcedSessionId?: string,
+		forcedLease?: SessionWriterLease,
+	): string | undefined {
 		this.#diskTail = Promise.resolve();
 		this.#clearDiskError();
-		this.#sessionId = mintSessionId();
+		this.#sessionId = forcedSessionId ?? mintSessionId();
 		this.#sessionName = undefined;
 		this.#titleSource = undefined;
 		this.#titleUpdatedAt = "";
@@ -963,11 +1274,11 @@ export class SessionManager {
 		if (this.#additionalDirectories.length > 0) {
 			this.#header.additionalDirectories = [...this.#additionalDirectories];
 		}
+		this.#intentIndex.clear();
 		this.#titleUpdatedAt = timestamp;
 
 		this.#entries = [];
 		this.#index.clear();
-		this.#fileIsCurrent = false;
 		this.#rewriteRequired = false;
 		this.#forceFileCreation = false;
 		this.#draftOnlySessionCleanupArmed = false;
@@ -982,18 +1293,33 @@ export class SessionManager {
 		this.#inMemoryArtifactCounter = 0;
 
 		if (this.#persist) {
-			this.#sessionFile =
+			const nextSessionFile =
 				forcedSessionFile ??
 				path.join(this.#sessionDir, `${fileSafeTimestamp(timestamp)}_${this.#sessionId}.jsonl`);
-			this.#rememberBreadcrumb(this.#cwd, this.#sessionFile, true);
+			const nextLease =
+				forcedLease?.writable && forcedLease.isFor(nextSessionFile)
+					? forcedLease
+					: this.#writerLease?.isFor(nextSessionFile)
+						? this.#writerLease!
+						: SessionWriterLease.acquire(nextSessionFile);
+			const previousLease = this.#writerLease;
+			this.#publicSessionFile = path.resolve(nextSessionFile);
+			this.#writerLease = nextLease;
+			this.#sessionFile = nextLease.canonicalPath;
+			if (previousLease && previousLease !== nextLease) {
+				if (currentSessionPeerIntent()) this.#deferredTransitionLease = previousLease;
+				else previousLease.release();
+			}
+			this.#rememberBreadcrumb(this.#cwd, this.#publicSessionFile ?? this.#sessionFile, true);
 		} else {
 			this.#sessionFile = undefined;
+			this.#publicSessionFile = undefined;
 		}
 
-		return this.#sessionFile;
+		return this.#publicSessionFile;
 	}
 
-	#applyEntries(header: SessionHeader, entries: SessionEntry[]): void {
+	#applyEntries(header: SessionHeader, entries: SessionEntry[], intentScanPoisoned = false): void {
 		this.#header = header;
 		this.#entries = entries;
 		this.#sessionId = header.id;
@@ -1001,6 +1327,10 @@ export class SessionManager {
 		this.#titleSource = header.titleSource;
 		this.#titleUpdatedAt = header.timestamp;
 		this.#index.rebuild(entries);
+		this.#intentIndex.clear();
+		if (intentScanPoisoned)
+			this.#intentIndex.add({ type: "custom", customType: SESSION_PEER_INTENT_CUSTOM_TYPE, data: {} });
+		for (const entry of entries) this.#intentIndex.add(entry);
 	}
 
 	#freshEntryFields(): { id: string; parentId: string | null; timestamp: string } {
@@ -1023,6 +1353,7 @@ export class SessionManager {
 	#recordEntry(entry: SessionEntry): void {
 		this.#entries.push(entry);
 		this.#index.insert(entry);
+		this.#intentIndex.add(entry);
 		const batch = this.#atomicEntryBatch;
 		if (batch?.collecting) batch.entryIds.add(entry.id);
 		if (batch && !batch.collecting) {
@@ -1127,7 +1458,8 @@ export class SessionManager {
 	}
 
 	captureState(): SessionManagerStateSnapshot {
-		return {
+		if (this.#closing) throw new Error("Session manager is closed");
+		const snapshot: SessionManagerStateSnapshot = {
 			cwd: this.#cwd,
 			sessionDir: this.#sessionDir,
 			sessionId: this.#sessionId,
@@ -1136,47 +1468,106 @@ export class SessionManager {
 			titleUpdatedAt: this.#titleUpdatedAt,
 			hasTitleSlot: this.#hasTitleSlot,
 			sessionFile: this.#sessionFile,
+			publicSessionFile: this.#publicSessionFile,
 			onDisk: this.#fileIsCurrent,
 			needsRewrite: this.#rewriteRequired,
 			draftOnlySessionCleanupArmed: this.#draftOnlySessionCleanupArmed,
-			// Snapshot header + entries by reference: switch/reload replaces the
-			// active header/array wholesale, so rollback needs no deep clone.
 			header: this.#header,
 			entries: [...this.#entries],
+			writerLease: this.#writerLease?.retainForTransfer(),
+			activeWriterLease: this.#writerLease,
 		};
+		this.#retainedSnapshots.add(snapshot);
+		return snapshot;
 	}
-
+	discardStateSnapshot(snapshot: SessionManagerStateSnapshot): void {
+		if (snapshot.consumed) throw new Error("Session state snapshot already consumed");
+		snapshot.consumed = true;
+		this.#retainedSnapshots.delete(snapshot);
+		snapshot.writerLease?.release();
+		snapshot.writerLease = undefined;
+	}
 	/**
 	 * Create an independent manager for the current logical session and branch.
-	 * The clone shares the storage backend but owns its entry index and writer, so
-	 * callers can finish session-owned work after this manager switches elsewhere.
-	 * Set `persist` false when the original session is intentionally being dropped.
 	 */
 	cloneCurrentSession(options?: { persist?: boolean }): SessionManager {
 		const persist = options?.persist ?? this.#persist;
 		const clone = new SessionManager(this.#cwd, this.#sessionDir, persist, this.#storage);
 		clone.#suppressBreadcrumb = true;
-		clone.restoreState(this.captureState());
+		const snapshot = this.captureState();
+		clone.#cwd = snapshot.cwd;
+		clone.#sessionDir = snapshot.sessionDir;
+		clone.#sessionId = snapshot.sessionId;
+		clone.#publicSessionFile = snapshot.publicSessionFile;
+		clone.#sessionName = snapshot.sessionName;
+		clone.#titleSource = snapshot.titleSource;
+		clone.#titleUpdatedAt = snapshot.titleUpdatedAt;
+		clone.#hasTitleSlot = snapshot.hasTitleSlot;
+		clone.#sessionFile = snapshot.sessionFile;
+		clone.#fileIsCurrent = snapshot.onDisk;
+		clone.#rewriteRequired = snapshot.needsRewrite;
+		clone.#draftOnlySessionCleanupArmed = snapshot.draftOnlySessionCleanupArmed;
+		clone.#applyEntries(snapshot.header, [...snapshot.entries]);
+		clone.#writerLease = persist ? snapshot.writerLease : undefined;
+		this.#retainedSnapshots.delete(snapshot);
+		snapshot.consumed = true;
 		if (!persist) {
 			clone.#sessionFile = undefined;
+			clone.#publicSessionFile = undefined;
 			clone.#fileIsCurrent = false;
 			clone.#rewriteRequired = false;
 			clone.#forceFileCreation = false;
+			snapshot.writerLease?.release();
+			snapshot.writerLease = undefined;
 		}
 		return clone;
 	}
+	/**
+	 * Activate this manager's retained writer lease after the source manager has
+	 * committed its transition and released the active permit.
+	 *
+	 * This deliberately exposes only the transfer handoff used by detached Bash
+	 * results; ordinary managers must acquire their own lease.
+	 */
+	activateTransferredWriterLease(): void {
+		if (!this.#persist || !this.#writerLease) return;
+		this.#writerLease.activateTransferredWriter();
+	}
 
+	async restoreStateAsync(snapshot: SessionManagerStateSnapshot): Promise<void> {
+		if (snapshot.consumed) throw new Error("Session state snapshot already consumed");
+		const epoch = this.#lifecycleEpoch;
+		this.#assertTransitionEpoch(epoch);
+		await this.#drainAndCloseWriter();
+		this.#assertTransitionEpoch(epoch);
+		this.restoreState(snapshot);
+	}
 	restoreState(snapshot: SessionManagerStateSnapshot): void {
+		if (snapshot.consumed) throw new Error("Session state snapshot already consumed");
+		if (this.#closing) {
+			this.discardStateSnapshot(snapshot);
+			throw new Error("Session manager transition invalidated");
+		}
+		snapshot.consumed = true;
+		this.#retainedSnapshots.delete(snapshot);
 		this.#closeWriterEventually();
-		this.#diskTail = Promise.resolve();
 		this.#clearDiskError();
-
+		const nextLease = snapshot.writerLease;
+		const previousLease = this.#writerLease;
+		if (previousLease && previousLease !== nextLease) previousLease.release();
+		if (snapshot.activeWriterLease && snapshot.activeWriterLease !== previousLease)
+			snapshot.activeWriterLease.release();
+		if (nextLease && !nextLease.writable) nextLease.activateTransferredWriter();
+		this.#writerLease = nextLease;
+		snapshot.writerLease = undefined;
+		this.#publicSessionFile = snapshot.publicSessionFile;
+		snapshot.activeWriterLease = undefined;
 		this.#cwd = snapshot.cwd;
 		this.#sessionDir = snapshot.sessionDir;
 		this.#sessionFile = snapshot.sessionFile;
 		this.#fileIsCurrent = snapshot.onDisk;
 		this.#rewriteRequired = snapshot.needsRewrite;
-		this.#forceFileCreation = snapshot.onDisk;
+		this.#forceFileCreation = snapshot.onDisk || snapshot.sessionFile !== undefined;
 		this.#draftOnlySessionCleanupArmed = snapshot.draftOnlySessionCleanupArmed;
 		this.#applyEntries(snapshot.header, [...snapshot.entries]);
 		this.#additionalDirectories = snapshot.header.additionalDirectories ?? [];
@@ -1187,77 +1578,178 @@ export class SessionManager {
 		this.#artifactManager = null;
 		this.#artifactManagerSessionFile = null;
 		this.#adoptedArtifactManager = null;
-
-		if (this.#sessionFile) this.#rememberBreadcrumb(this.#cwd, this.#sessionFile);
+		if (this.#sessionFile) this.#rememberBreadcrumb(this.#cwd, this.#publicSessionFile ?? this.#sessionFile);
 	}
-
 	/** Switch to a different session file (resume / branch). */
-	async setSessionFile(sessionFile: string): Promise<void> {
-		await this.#drainAndCloseWriter();
-		this.#clearDiskError();
-		this.#draftOnlySessionCleanupArmed = false;
-
+	async setSessionFile(sessionFile: string, preparedLease?: SessionWriterLease): Promise<void> {
+		const epoch = this.#lifecycleEpoch;
+		this.#assertTransitionEpoch(epoch);
 		const resolvedSessionFile = path.resolve(sessionFile);
-		this.#sessionFile = resolvedSessionFile;
-		this.#rememberBreadcrumb(this.#cwd, resolvedSessionFile);
-
-		const titleSlot = await readTitleSlotFromFile(resolvedSessionFile, this.#storage);
-		const fileEntries = await loadEntriesFromFile(resolvedSessionFile, this.#storage);
-		if (fileEntries.length === 0) {
-			// Explicit but empty/missing path (e.g. --session flag): start fresh but
-			// keep the requested path and materialize the header immediately.
-			this.#resetToNewSession(undefined, resolvedSessionFile);
-			this.#forceFileCreation = true;
-			await this.#rewriteAtomically();
-			this.#fileIsCurrent = true;
-			return;
+		const plan = currentSessionTransitionPlan();
+		if (plan?.consumed) throw new Error("Session transition plan already consumed");
+		if (
+			plan?.targetSessionPath &&
+			canonicalSessionIdentity(plan.targetSessionPath).canonicalPath !==
+				canonicalSessionIdentity(resolvedSessionFile).canonicalPath
+		) {
+			throw new Error("Session transition plan target mismatch");
 		}
-
-		const migrated = migrateToCurrentVersion(fileEntries);
-		await resolveBlobRefsInEntries(fileEntries, this.#blobs);
-		// loadEntriesFromFile guarantees entries[0] is a valid session header.
-		const header = fileEntries[0] as SessionHeader;
-
-		// Adopt the loaded session's working directory. Sessions live in a dir
-		// keyed by their cwd, so resuming a session from another project must
-		// re-point cwd/sessionDir at that project — unless that project directory
-		// no longer exists on disk, in which case adopting it (and the process
-		// chdir interactive mode then performs) would fail with ENOENT. Keep the
-		// current cwd so the resumed session stays where the user already is.
-		const headerCwd = header.cwd ? path.resolve(header.cwd) : undefined;
-		if (headerCwd && headerCwd !== path.resolve(this.#cwd) && (await directoryExists(headerCwd))) {
-			this.#cwd = headerCwd;
-			this.#sessionDir = path.dirname(resolvedSessionFile);
-			this.#rememberBreadcrumb(this.#cwd, resolvedSessionFile);
-		}
-
-		this.#applyEntries(header, fileEntries.slice(1) as SessionEntry[]);
-		this.#additionalDirectories = header.additionalDirectories ?? [];
-		this.#titleUpdatedAt = titleSlot?.updatedAt ?? header.timestamp;
-		this.#hasTitleSlot = titleSlot !== undefined;
-		this.#fileIsCurrent = true;
-		this.#rewriteRequired = migrated;
-		this.#forceFileCreation = true;
-		this.#artifactManager = null;
-		this.#artifactManagerSessionFile = null;
-
-		if (this.sanitizeLoadedOpenAIResponsesReplayMetadata()) this.#rewriteRequired = true;
-	}
-
-	/** Start a new session. Drains and closes any existing writer first. */
-	async newSession(options?: NewSessionOptions): Promise<string | undefined> {
-		await this.#drainAndCloseWriter();
-		return this.#resetToNewSession(options);
-	}
-
-	/** Delete a session file and its artifact directory. ENOENT is treated as success. */
-	async dropSession(sessionPath: string): Promise<void> {
-		await this.#drainAndCloseWriter();
+		if (plan) plan.consumed = true;
+		const samePath = this.#writerLease?.isFor(resolvedSessionFile) === true;
+		const acquiredLease =
+			preparedLease ??
+			plan?.targetLease ??
+			(samePath
+				? this.#writerLease!
+				: await this.#trackPreparedLease(SessionWriterLease.acquire(resolvedSessionFile)));
+		const prepared = acquiredLease;
+		if (!prepared) throw new Error("Transition target has no writer lease");
+		const canonicalSessionFile = prepared.canonicalPath;
+		const previousLease = this.#writerLease;
+		const snapshot = this.captureState();
+		let targetInstalled = false;
 		try {
-			await this.#storage.deleteSessionWithArtifacts(sessionPath);
-		} catch (err) {
-			if (!isEnoent(err)) throw err;
+			const titleSlot = await readTitleSlotFromFile(canonicalSessionFile, this.#storage);
+			const fileEntries = await loadEntriesFromFile(canonicalSessionFile, this.#storage);
+			this.#assertTransitionEpoch(epoch);
+			await this.#drainAndCloseWriter();
+			this.#assertTransitionEpoch(epoch);
+			// Keep the source lease held while the target is loaded and its
+			// accepted intent marker is durably written. Only then release it.
+			this.#writerLease = prepared;
+			this.#sessionFile = prepared.canonicalPath;
+			this.#publicSessionFile = resolvedSessionFile;
+			targetInstalled = true;
+			this.#draftOnlySessionCleanupArmed = false;
+			if (fileEntries.length === 0) {
+				this.#resetToNewSession(undefined, resolvedSessionFile, plan?.targetSessionId, prepared);
+				this.#forceFileCreation = true;
+				await this.#rewriteAtomically();
+				this.#assertTransitionEpoch(epoch);
+				this.#fileIsCurrent = true;
+			} else {
+				const migrated = migrateToCurrentVersion(fileEntries);
+				await resolveBlobRefsInEntries(fileEntries, this.#blobs);
+				this.#assertTransitionEpoch(epoch);
+				const header = fileEntries[0] as SessionHeader;
+				if (plan?.targetSessionId && plan.targetSessionId !== header.id)
+					throw new Error("Session transition plan identity mismatch");
+				const headerCwd = header.cwd ? path.resolve(header.cwd) : undefined;
+				if (headerCwd && headerCwd !== path.resolve(this.#cwd) && (await directoryExists(headerCwd))) {
+					this.#assertTransitionEpoch(epoch);
+					this.#cwd = headerCwd;
+					this.#sessionDir = path.dirname(canonicalSessionFile);
+				}
+				this.#applyEntries(
+					header,
+					fileEntries.slice(1) as SessionEntry[],
+					hasPoisonedSessionIntentMarkers(fileEntries),
+				);
+				this.#additionalDirectories = header.additionalDirectories ?? [];
+				this.#titleUpdatedAt = titleSlot?.updatedAt ?? header.timestamp;
+				this.#rewriteRequired = migrated;
+				this.#artifactManager = null;
+				this.#artifactManagerSessionFile = null;
+				if (this.sanitizeLoadedOpenAIResponsesReplayMetadata()) this.#rewriteRequired = true;
+			}
+			this.#rememberBreadcrumb(this.#cwd, this.#publicSessionFile ?? this.#sessionFile);
+			await this.#prepareAmbientTransitionIntent(this);
+			this.#assertTransitionEpoch(epoch);
+			await this.#completeAmbientTransitionIntent();
+			this.#assertTransitionEpoch(epoch);
+			if (previousLease && previousLease !== prepared) previousLease.release();
+			this.discardStateSnapshot(snapshot);
+		} catch (error) {
+			try {
+				await this.#completeAmbientTransitionIntent("failed");
+			} catch {}
+			if (targetInstalled) await this.restoreStateAsync(snapshot);
+			this.#untrackPreparedLease(prepared);
+			if (prepared !== previousLease && !targetInstalled) prepared.release();
+			throw error;
 		}
+	}
+
+	/** Start a new session. Acquire the replacement lease before draining the source writer. */
+	async newSession(options?: NewSessionOptions): Promise<string | undefined> {
+		const snapshot = this.captureState();
+		const epoch = this.#lifecycleEpoch;
+		let preparedTargetLease: SessionWriterLease | undefined;
+		let targetInstalled = false;
+		try {
+			const plan = currentSessionTransitionPlan();
+			if (plan?.consumed) throw new Error("Session transition plan already consumed");
+			const targetSessionId = plan?.targetSessionId ?? mintSessionId();
+			const targetSessionFile =
+				plan?.targetSessionPath ??
+				path.join(this.#sessionDir, `${fileSafeTimestamp(nowIso())}_${targetSessionId}.jsonl`);
+			preparedTargetLease =
+				plan?.targetLease ??
+				(this.#writerLease?.isFor(targetSessionFile)
+					? this.#writerLease
+					: await this.#trackPreparedLease(SessionWriterLease.acquire(targetSessionFile)));
+			if (!preparedTargetLease) throw new Error("New session target has no writer lease");
+
+			// Keep the source permit while the replacement target is acquired. The
+			// reset below installs the target and only then releases the source.
+			await this.#drainAndCloseWriter();
+			this.#assertTransitionEpoch(epoch);
+			if (plan) plan.consumed = true;
+			const result = this.#resetToNewSession(options, targetSessionFile, targetSessionId, preparedTargetLease);
+			targetInstalled = true;
+			this.#untrackPreparedLease(preparedTargetLease);
+			await this.#prepareAmbientTransitionIntent(this);
+			this.#assertTransitionEpoch(epoch);
+			await this.#completeAmbientTransitionIntent();
+			this.#assertTransitionEpoch(epoch);
+			this.#deferredTransitionLease?.release();
+			this.#deferredTransitionLease = undefined;
+			this.discardStateSnapshot(snapshot);
+			return result;
+		} catch (error) {
+			try {
+				await this.#completeAmbientTransitionIntent("failed");
+			} catch {}
+			this.#deferredTransitionLease?.release();
+			this.#deferredTransitionLease = undefined;
+			if (targetInstalled) await this.restoreStateAsync(snapshot);
+			else this.discardStateSnapshot(snapshot);
+			if (preparedTargetLease && !targetInstalled) {
+				this.#untrackPreparedLease(preparedTargetLease);
+				preparedTargetLease.release();
+			}
+			throw error;
+		}
+	}
+
+	/** Delete a session while holding the corresponding writer lease. */
+	static async deletePersistedSession(
+		sessionPath: string,
+		storage: SessionStorage = new FileSessionStorage(),
+		currentLease?: SessionWriterLease,
+	): Promise<void> {
+		const lease = currentLease?.isFor(sessionPath) ? undefined : SessionWriterLease.acquire(sessionPath);
+		let treeLeases: SessionTreeLeaseSet | undefined;
+		try {
+			treeLeases = acquireSessionTreeLeases(
+				sessionPath,
+				undefined,
+				lease ? [lease] : currentLease ? [currentLease] : [],
+			);
+			try {
+				await storage.deleteSessionWithArtifacts(lease?.canonicalPath ?? currentLease!.canonicalPath, treeLeases);
+			} catch (err) {
+				if (!isEnoent(err)) throw err;
+			}
+		} finally {
+			treeLeases?.release();
+			lease?.release();
+		}
+	}
+	async dropSession(sessionPath: string): Promise<void> {
+		if (this.#persist) this.#assertWriterLease();
+		await this.#drainAndCloseWriter();
+		await SessionManager.deletePersistedSession(sessionPath, this.#storage, this.#writerLease);
 	}
 
 	/**
@@ -1267,40 +1759,96 @@ export class SessionManager {
 	async fork(): Promise<{ oldSessionFile: string; newSessionFile: string } | undefined> {
 		if (!this.#persist || !this.#sessionFile) return undefined;
 
+		const snapshot = this.captureState();
+		const epoch = this.#lifecycleEpoch;
+		this.#assertTransitionEpoch(epoch);
 		const oldSessionFile = this.#sessionFile;
 		const parentSessionId = this.#sessionId;
-		await this.#drainAndCloseWriter();
-		this.#clearDiskError();
+		const previousLease = this.#writerLease;
+		let nextLease: SessionWriterLease | undefined;
+		let targetInstalled = false;
+		let treeLeases: SessionTreeLeaseSet | undefined;
+		try {
+			await this.#drainAndCloseWriter();
+			this.#assertTransitionEpoch(epoch);
+			this.#clearDiskError();
 
-		const timestamp = nowIso();
-		this.#sessionId = mintSessionId();
-		this.#sessionFile = path.join(this.#sessionDir, `${fileSafeTimestamp(timestamp)}_${this.#sessionId}.jsonl`);
-		this.#header = {
-			type: "session",
-			version: CURRENT_SESSION_VERSION,
-			id: this.#sessionId,
-			title: this.#header.title ?? this.#sessionName,
-			titleSource: this.#header.titleSource ?? this.#titleSource,
-			timestamp,
-			cwd: this.#cwd,
-			additionalDirectories: this.#additionalDirectories.length > 0 ? [...this.#additionalDirectories] : undefined,
-			parentSession: parentSessionId,
-			providerPromptCacheKey: this.#header.providerPromptCacheKey ?? parentSessionId,
-		};
-		this.#sessionName = this.#header.title;
-		this.#titleSource = this.#header.titleSource;
-		this.#titleUpdatedAt = timestamp;
-		this.#hasTitleSlot = true;
-		this.#fileIsCurrent = false;
-		this.#rewriteRequired = false;
-		this.#forceFileCreation = true;
-		this.#draftOnlySessionCleanupArmed = false;
-		this.#artifactManager = null;
-		this.#artifactManagerSessionFile = null;
-		this.#rememberBreadcrumb(this.#cwd, this.#sessionFile);
-
-		await this.#rewriteAtomically();
-		return { oldSessionFile, newSessionFile: this.#sessionFile };
+			const plan = currentSessionTransitionPlan();
+			if (plan?.consumed) throw new Error("Session transition plan already consumed");
+			if (plan) plan.consumed = true;
+			const timestamp = nowIso();
+			this.#sessionId = plan?.targetSessionId ?? mintSessionId();
+			const nextSessionFile =
+				plan?.targetSessionPath ??
+				path.join(this.#sessionDir, `${fileSafeTimestamp(timestamp)}_${this.#sessionId}.jsonl`);
+			nextLease = plan?.targetLease ?? (await this.#trackPreparedLease(SessionWriterLease.acquire(nextSessionFile)));
+			if (!nextLease) throw new Error("Fork target has no writer lease");
+			this.#writerLease = nextLease;
+			this.#sessionFile = nextLease.canonicalPath;
+			this.#publicSessionFile = nextSessionFile;
+			targetInstalled = true;
+			treeLeases = acquireSessionTreeLeases(
+				oldSessionFile,
+				this.#sessionFile,
+				[previousLease, nextLease].filter((lease): lease is SessionWriterLease => !!lease),
+			);
+			this.#treeLeaseSets.add(treeLeases);
+			this.#header = {
+				type: "session",
+				version: CURRENT_SESSION_VERSION,
+				id: this.#sessionId,
+				title: this.#header.title ?? this.#sessionName,
+				titleSource: this.#header.titleSource ?? this.#titleSource,
+				timestamp,
+				cwd: this.#cwd,
+				additionalDirectories:
+					this.#additionalDirectories.length > 0 ? [...this.#additionalDirectories] : undefined,
+				parentSession: parentSessionId,
+				providerPromptCacheKey: this.#header.providerPromptCacheKey ?? parentSessionId,
+			};
+			this.#sessionName = this.#header.title;
+			this.#titleSource = this.#header.titleSource;
+			this.#titleUpdatedAt = timestamp;
+			this.#hasTitleSlot = true;
+			this.#fileIsCurrent = false;
+			this.#rewriteRequired = false;
+			this.#forceFileCreation = true;
+			await this.#rewriteAtomically();
+			this.#assertTransitionEpoch(epoch);
+			await this.#prepareAmbientTransitionIntent(this);
+			this.#assertTransitionEpoch(epoch);
+			await copyForkArtifacts(this.#storage, oldSessionFile, this.#sessionFile, treeLeases);
+			this.#assertTransitionEpoch(epoch);
+			await this.#completeAmbientTransitionIntent();
+			this.#assertTransitionEpoch(epoch);
+			if (previousLease && previousLease !== nextLease) previousLease.release();
+			treeLeases.release();
+			this.#treeLeaseSets.delete(treeLeases);
+			treeLeases = undefined;
+			this.#untrackPreparedLease(nextLease);
+			this.discardStateSnapshot(snapshot);
+			return { oldSessionFile, newSessionFile: this.#sessionFile };
+		} catch (error) {
+			try {
+				await this.#completeAmbientTransitionIntent("failed");
+			} catch {}
+			if (targetInstalled && treeLeases && nextLease) {
+				try {
+					await this.#storage.deleteSessionWithArtifacts(nextLease.canonicalPath, treeLeases);
+				} catch (cleanupError) {
+					throw this.#latchIndeterminate(toError(error), [toError(cleanupError)]);
+				}
+			}
+			if (targetInstalled) await this.restoreStateAsync(snapshot);
+			else this.discardStateSnapshot(snapshot);
+			if (treeLeases) {
+				treeLeases.release();
+				this.#treeLeaseSets.delete(treeLeases);
+			}
+			this.#untrackPreparedLease(nextLease);
+			if (nextLease && nextLease !== previousLease && !targetInstalled) nextLease.release();
+			throw error;
+		}
 	}
 
 	/**
@@ -1324,35 +1872,72 @@ export class SessionManager {
 				? computeDefaultSessionDir(resolvedCwd, this.#storage, managedRoot)
 				: computeDefaultSessionDir(resolvedCwd, this.#storage));
 
+		const moveSnapshot = this.captureState();
+		const plan = currentSessionTransitionPlan();
+		if (plan?.consumed) throw new Error("Session transition plan already consumed");
+		if (plan) plan.consumed = true;
+		const epoch = this.#lifecycleEpoch;
+		this.#assertTransitionEpoch(epoch);
+		let movedFromPath: string | undefined;
+		let movedToPath: string | undefined;
+		let treeLeases: SessionTreeLeaseSet | undefined;
+		let movedFromArtifacts: string | undefined;
+		let movedToArtifacts: string | undefined;
 		let sessionFileExisted = false;
-
+		let preparedTargetLease: SessionWriterLease | undefined;
+		let sourceLeaseForMove: SessionWriterLease | undefined;
+		let rollbackIndeterminate = false;
 		if (this.#persist && this.#sessionFile) {
 			this.#storage.ensureDirSync(nextSessionDir);
 			await this.#drainAndCloseWriter();
+			this.#assertTransitionEpoch(epoch);
 			this.#clearDiskError();
 
 			const oldSessionFile = this.#sessionFile;
-			const newSessionFile = path.join(nextSessionDir, path.basename(oldSessionFile));
+			const newSessionFile = plan?.targetSessionPath ?? path.join(nextSessionDir, path.basename(oldSessionFile));
 			const oldArtifactsDir = artifactsDirectoryFor(oldSessionFile)!;
 			const newArtifactsDir = artifactsDirectoryFor(newSessionFile)!;
-			const sessionPathChanged = path.resolve(oldSessionFile) !== path.resolve(newSessionFile);
+			movedFromPath = oldSessionFile;
+			movedToPath = newSessionFile;
+			movedFromArtifacts = oldArtifactsDir;
+			movedToArtifacts = newArtifactsDir;
+			const sessionPathChanged = this.#writerLease
+				? !this.#writerLease.isFor(newSessionFile)
+				: path.resolve(oldSessionFile) !== path.resolve(newSessionFile);
 			const artifactPathChanged = path.resolve(oldArtifactsDir) !== path.resolve(newArtifactsDir);
+			preparedTargetLease =
+				plan?.targetLease ??
+				(sessionPathChanged
+					? await this.#trackPreparedLease(SessionWriterLease.acquire(newSessionFile))
+					: this.#writerLease);
 			sessionFileExisted = this.#storage.existsSync(oldSessionFile);
+			if (preparedTargetLease && !preparedTargetLease.isFor(newSessionFile)) {
+				preparedTargetLease.release();
+				this.#untrackPreparedLease(preparedTargetLease);
+				preparedTargetLease = await this.#trackPreparedLease(SessionWriterLease.acquire(newSessionFile));
+			}
+			treeLeases = acquireSessionTreeLeases(oldSessionFile, newSessionFile, [
+				...(this.#writerLease ? [this.#writerLease] : []),
+				...(preparedTargetLease && preparedTargetLease !== this.#writerLease ? [preparedTargetLease] : []),
+			]);
+			this.#treeLeaseSets.add(treeLeases);
 
 			let sessionMoved = false;
 			let artifactsMoved = false;
-
 			try {
 				if (sessionFileExisted && sessionPathChanged) {
 					await fs.promises.rename(oldSessionFile, newSessionFile);
+					this.#assertTransitionEpoch(epoch);
 					sessionMoved = true;
 				}
 
 				if (artifactPathChanged) {
 					try {
 						const artifactStat = await fs.promises.stat(oldArtifactsDir);
+						this.#assertTransitionEpoch(epoch);
 						if (artifactStat.isDirectory()) {
 							await fs.promises.rename(oldArtifactsDir, newArtifactsDir);
+							this.#assertTransitionEpoch(epoch);
 							artifactsMoved = true;
 						}
 					} catch (err) {
@@ -1364,9 +1949,8 @@ export class SessionManager {
 					try {
 						await fs.promises.rename(newArtifactsDir, oldArtifactsDir);
 					} catch (rollbackErr) {
-						throw new Error(
-							`Failed to move artifacts and rollback: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
-						);
+						rollbackIndeterminate = true;
+						throw this.#latchIndeterminate(toError(err), [toError(rollbackErr)]);
 					}
 				}
 
@@ -1374,41 +1958,83 @@ export class SessionManager {
 					try {
 						await fs.promises.rename(newSessionFile, oldSessionFile);
 					} catch (rollbackErr) {
-						throw new Error(
-							`Failed to move session file and rollback: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
-						);
+						rollbackIndeterminate = true;
+						throw this.#latchIndeterminate(toError(err), [toError(rollbackErr)]);
 					}
 				}
 
+				if (preparedTargetLease && preparedTargetLease !== this.#writerLease) preparedTargetLease.release();
+				treeLeases?.release();
+				if (treeLeases) this.#treeLeaseSets.delete(treeLeases);
 				throw err;
 			}
 
-			this.#sessionFile = newSessionFile;
+			this.#sessionFile = preparedTargetLease?.canonicalPath ?? this.#sessionFile;
+			this.#publicSessionFile = path.resolve(newSessionFile);
 			this.#artifactManager = null;
 			this.#artifactManagerSessionFile = null;
 		}
-
-		this.#cwd = resolvedCwd;
-		this.#sessionDir = nextSessionDir;
-		this.#header.cwd = resolvedCwd;
-		// Re-filter additional roots: the new cwd may have been an additional root,
-		// or it may now contain/subsume one. Re-normalize to keep the invariant
-		// that cwd is never also listed as an additional directory.
-		if (this.#additionalDirectories.length > 0) {
-			this.#additionalDirectories = this.#additionalDirectories.filter(d => d !== resolvedCwd);
-			this.#header.additionalDirectories =
-				this.#additionalDirectories.length > 0 ? this.#additionalDirectories : undefined;
+		if (preparedTargetLease && preparedTargetLease !== this.#writerLease) {
+			sourceLeaseForMove = this.#writerLease;
+			this.#writerLease = preparedTargetLease;
 		}
-
-		// Rewrite at the new location when the file already existed (update cwd) or
-		// there is in-memory output worth materializing; otherwise stay lazy.
-		const hasAssistant = this.#historyContainsAssistantMessage();
-		if (this.#persist && this.#sessionFile && (sessionFileExisted || hasAssistant)) {
-			this.#forceFileCreation = true;
-			await this.#rewriteAtomically();
+		try {
+			this.#cwd = resolvedCwd;
+			this.#sessionDir = nextSessionDir;
+			this.#header.cwd = resolvedCwd;
+			// Re-filter additional roots: the new cwd may have been an additional root,
+			// or it may now contain/subsume one. Re-normalize to keep the invariant
+			// that cwd is never also listed as an additional directory.
+			if (this.#additionalDirectories.length > 0) {
+				this.#additionalDirectories = this.#additionalDirectories.filter(d => d !== resolvedCwd);
+				this.#header.additionalDirectories =
+					this.#additionalDirectories.length > 0 ? this.#additionalDirectories : undefined;
+			}
+			const hasAssistant = this.#historyContainsAssistantMessage();
+			if (this.#persist && this.#sessionFile && (sessionFileExisted || hasAssistant)) {
+				await this.#prepareAmbientTransitionIntent(this);
+				this.#assertTransitionEpoch(epoch);
+				await this.#rewriteAtomically();
+				this.#assertTransitionEpoch(epoch);
+			}
+			if (this.#sessionFile) this.#rememberBreadcrumb(resolvedCwd, this.#publicSessionFile ?? this.#sessionFile);
+			await this.#prepareAmbientTransitionIntent(this);
+			this.#assertTransitionEpoch(epoch);
+			await this.#completeAmbientTransitionIntent();
+			this.#assertTransitionEpoch(epoch);
+			if (sourceLeaseForMove && sourceLeaseForMove !== this.#writerLease) sourceLeaseForMove.release();
+			this.#untrackPreparedLease(preparedTargetLease);
+			this.discardStateSnapshot(moveSnapshot);
+			treeLeases?.release();
+			if (treeLeases) this.#treeLeaseSets.delete(treeLeases);
+		} catch (error) {
+			try {
+				await this.#completeAmbientTransitionIntent("failed");
+			} catch {}
+			if (!rollbackIndeterminate) {
+				if (movedToArtifacts && movedFromArtifacts && this.#storage.existsSync(movedToArtifacts)) {
+					try {
+						await fs.promises.rename(movedToArtifacts, movedFromArtifacts);
+					} catch {}
+				}
+				if (movedToPath && movedFromPath && this.#storage.existsSync(movedToPath)) {
+					try {
+						await fs.promises.rename(movedToPath, movedFromPath);
+					} catch {}
+				}
+				try {
+					await this.restoreStateAsync(moveSnapshot);
+				} finally {
+					this.#untrackPreparedLease(preparedTargetLease);
+					if (preparedTargetLease && preparedTargetLease !== this.#writerLease) preparedTargetLease.release();
+				}
+			}
+			if (!rollbackIndeterminate) {
+				treeLeases?.release();
+				if (treeLeases) this.#treeLeaseSets.delete(treeLeases);
+			}
+			throw error;
 		}
-
-		if (this.#sessionFile) this.#rememberBreadcrumb(resolvedCwd, this.#sessionFile);
 	}
 
 	/**
@@ -1424,26 +2050,62 @@ export class SessionManager {
 
 	/** Persist this session's transcript as a newly identified OMP session. */
 	async persistCopy(
-		options?: { sessionDir?: string; suppressBreadcrumb?: boolean },
-		storage: SessionStorage = new FileSessionStorage(),
+		options?: { sessionDir?: string; sessionFile?: string; suppressBreadcrumb?: boolean },
+		storage: SessionStorage = this.#storage,
 	): Promise<SessionManager> {
-		const sessionDir = options?.sessionDir ?? SessionManager.getDefaultSessionDir(this.#cwd, undefined, storage);
+		this.#assertWriterLease();
+		const sessionFile = options?.sessionFile;
+		const sessionDir =
+			options?.sessionDir ??
+			(sessionFile ? path.dirname(path.resolve(sessionFile)) : undefined) ??
+			SessionManager.getDefaultSessionDir(this.#cwd, undefined, storage);
 		const manager = new SessionManager(this.#cwd, sessionDir, true, storage);
-		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
-		manager.#resetToNewSession();
-		manager.#sessionName = this.#sessionName;
-		manager.#titleSource = this.#titleSource;
-		manager.#titleUpdatedAt = this.#titleUpdatedAt;
-		manager.#header.title = this.#sessionName;
-		manager.#header.titleSource = this.#titleSource;
-		manager.#additionalDirectories = [...this.#additionalDirectories];
-		manager.#header.additionalDirectories =
-			manager.#additionalDirectories.length > 0 ? [...manager.#additionalDirectories] : undefined;
-		manager.#entries = structuredClone(this.#entries);
-		manager.#index.rebuild(manager.#entries);
-		manager.#forceFileCreation = true;
-		await manager.#rewriteAtomically();
-		return manager;
+		let treeLeases: SessionTreeLeaseSet | undefined;
+		try {
+			manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
+			manager.#resetToNewSession(undefined, sessionFile);
+			if (this.#sessionFile && manager.#sessionFile) {
+				treeLeases = acquireSessionTreeLeases(
+					this.#sessionFile,
+					manager.#sessionFile,
+					[this.#writerLease, manager.#writerLease].filter((lease): lease is SessionWriterLease => !!lease),
+				);
+				this.#treeLeaseSets.add(treeLeases);
+			}
+			manager.#sessionName = this.#sessionName ?? this.#header.title;
+			manager.#titleSource = this.#titleSource ?? this.#header.titleSource;
+			manager.#titleUpdatedAt = this.#titleUpdatedAt || this.#header.timestamp;
+			manager.#header.title = manager.#sessionName;
+			manager.#header.titleSource = manager.#titleSource;
+			manager.#additionalDirectories = [...this.#additionalDirectories];
+			manager.#header.additionalDirectories =
+				manager.#additionalDirectories.length > 0 ? [...manager.#additionalDirectories] : undefined;
+			manager.#entries = structuredClone(this.#entries);
+			manager.#index.rebuild(manager.#entries);
+			manager.#forceFileCreation = true;
+			await manager.#rewriteAtomically();
+			if (treeLeases && this.#sessionFile && manager.#sessionFile) {
+				await copyForkArtifacts(storage, this.#sessionFile, manager.#sessionFile, treeLeases);
+				treeLeases.release();
+				this.#treeLeaseSets.delete(treeLeases);
+				treeLeases = undefined;
+			}
+			return manager;
+		} catch (error) {
+			if (treeLeases) {
+				try {
+					if (manager.#sessionFile) await storage.deleteSessionWithArtifacts(manager.#sessionFile, treeLeases);
+				} finally {
+					treeLeases.release();
+					this.#treeLeaseSets.delete(treeLeases);
+					treeLeases = undefined;
+				}
+			}
+			try {
+				await manager.close();
+			} catch {}
+			throw error;
+		}
 	}
 
 	/**
@@ -1545,6 +2207,24 @@ export class SessionManager {
 		if (this.#diskFailure) throw this.#diskFailure;
 	}
 
+	/** Flushes queued bytes and commits the containing journal durably. */
+	async flushDurable(): Promise<"durable" | "process_lifetime"> {
+		if (!this.#persist || !this.#sessionFile) return "process_lifetime";
+		this.#assertWriterLease();
+		let persistence: "durable" | "process_lifetime" = "durable";
+		await this.#scheduleDiskWork(async () => {
+			if (this.#writer?.isOpen()) {
+				if (this.#writer.flushDurable) persistence = await this.#writer.flushDurable();
+				else {
+					await this.#writer.flush();
+					persistence = "process_lifetime";
+				}
+			} else await this.#storage.drain();
+		});
+		if (this.#diskFailure) throw this.#diskFailure;
+		return persistence;
+	}
+
 	/**
 	 * Synchronously makes the current append-only session durable. Avoid rewriting
 	 * an already-current file: large restored sessions can contain GiB of compacted
@@ -1583,7 +2263,7 @@ export class SessionManager {
 			return;
 		}
 		try {
-			await this.#storage.deleteSessionWithArtifacts(sessionFile);
+			await SessionManager.deletePersistedSession(sessionFile, this.#storage, this.#writerLease);
 			this.#fileIsCurrent = false;
 			this.#forceFileCreation = false;
 			this.#hasTitleSlot = false;
@@ -1597,19 +2277,39 @@ export class SessionManager {
 
 	/** Flush, then close the append writer. */
 	async close(): Promise<void> {
-		if (!this.#persist) return;
-		await this.#scheduleDiskWork(async () => {
-			const hadWriter = this.#writer !== undefined;
-			await this.#closeWriterHandle();
-			if (hadWriter || (this.#sessionFile && this.#storage.existsSync(this.#sessionFile)))
-				this.#fileIsCurrent = true;
-		});
-		await this.#dropIfEmptyAndNoDraft();
-		// Wait for any queued backing writes (IndexedSessionStorage per-path
-		// tail) to become durable so a graceful shutdown does not exit while
-		// a fire-and-forget publish is still on the wire.
-		await this.#storage.drain();
-		if (this.#diskFailure) throw this.#diskFailure;
+		if (!this.#persist || this.#closing) return;
+		this.#closing = true;
+		this.#lifecycleEpoch++;
+		try {
+			if (this.#writerLease?.writable) {
+				await this.#drainAndCloseWriter();
+				await this.#storage.drain();
+				if (this.#diskFailure) throw this.#diskFailure;
+				// Metadata-only journals may be removed only after every writer and
+				// backend operation has drained, while this manager still owns the
+				// lease used to guard deletion.
+				await this.#dropIfEmptyAndNoDraft();
+			}
+		} finally {
+			for (const snapshot of this.#retainedSnapshots) {
+				if (!snapshot.consumed) {
+					snapshot.consumed = true;
+					snapshot.writerLease?.release();
+					snapshot.writerLease = undefined;
+				}
+			}
+			for (const treeLeases of this.#treeLeaseSets) treeLeases.release();
+			this.#treeLeaseSets.clear();
+			this.#retainedSnapshots.clear();
+			for (const lease of this.#preparedTransitionLeases) lease.release();
+			for (const guard of this.#preparedCreationLeases.values()) guard.release();
+			this.#preparedCreationLeases.clear();
+			this.#preparedTransitionLeases.clear();
+			this.#deferredTransitionLease?.release();
+			this.#deferredTransitionLease = undefined;
+			this.#writerLease?.release();
+			this.#writerLease = undefined;
+		}
 	}
 
 	getCwd(): string {
@@ -1712,7 +2412,6 @@ export class SessionManager {
 		const mainOutput = Math.max(0, this.#index.usageSnapshot().output - this.#turnOutputBaseline);
 		return { total: this.#turnBudgetTotal, spent: mainOutput + this.#turnEvalOutput, hard: this.#turnBudgetHard };
 	}
-
 	getSessionDir(): string {
 		return this.#sessionDir;
 	}
@@ -1722,7 +2421,7 @@ export class SessionManager {
 	}
 
 	getSessionFile(): string | undefined {
-		return this.#sessionFile;
+		return this.#publicSessionFile;
 	}
 
 	getArtifactsDir(): string | null {
@@ -1756,8 +2455,8 @@ export class SessionManager {
 	async getArtifactPath(id: string): Promise<string | null> {
 		return (await this.#artifactManagerForSession()?.getPath(id)) ?? null;
 	}
-
 	async saveDraft(text: string): Promise<void> {
+		if (this.#persist) this.#assertWriterLease();
 		const draftPath = this.#draftPath();
 		if (!draftPath || !this.#persist) return;
 
@@ -1829,10 +2528,11 @@ export class SessionManager {
 	 *   Auto titles are ignored once the user has set a name.
 	 */
 	async setSessionName(name: string, source: SessionTitleSource = "auto", trigger?: string): Promise<boolean> {
-		if (this.#titleSource === "user" && source === "auto") return false;
+		if (this.#persist) this.#assertWriterLease();
 
 		const title = SessionManager.#cleanTitle(name);
 		if (!title) return false;
+		if (source === "auto" && this.#titleSource === "user") return false;
 
 		const previousTitle = this.#sessionName;
 		const timestamp = nowIso();
@@ -2003,13 +2703,75 @@ export class SessionManager {
 		this.#recordEntry(entry);
 		return entry.id;
 	}
+	appendSessionPeerIntent(data: SessionPeerIntentData): string {
+		this.#assertWriterLease();
+		return this.appendCustomEntry(SESSION_PEER_INTENT_CUSTOM_TYPE, data);
+	}
+
+	getSessionPeerIntent(originSessionId: string, intentId: string, fingerprint?: string): IntentOutcome | undefined {
+		return this.#intentIndex.lookup(originSessionId, intentId, fingerprint);
+	}
+
+	getSessionPeerIntentExact(originSessionId: string, intentId: string, fingerprint?: string): IntentLookup {
+		return this.#intentIndex.exactLookup(originSessionId, intentId, fingerprint);
+	}
+	createSessionIntentLedger(
+		options: Omit<SessionIntentLedgerOptions, "index" | "append" | "flushDurable"> = {},
+	): SessionIntentLedger {
+		return new SessionIntentLedger({
+			...options,
+			index: this.#intentIndex,
+			append: data => {
+				this.appendSessionPeerIntent(data);
+			},
+			flushDurable: () => this.flushDurable().then(() => undefined),
+		});
+	}
+	async prepareSessionTransitionIntent(
+		ledger: SessionIntentLedger,
+		input: Omit<SessionPeerIntentData, "status">,
+		target: SessionManager = this,
+	): Promise<IntentOutcome> {
+		return ledger.prepareTarget(
+			input,
+			data => {
+				target.appendSessionPeerIntent(data);
+			},
+			() => target.flushDurable(),
+		);
+	}
+
+	appendSessionTransitionTerminalIntent(data: SessionPeerIntentData): string {
+		return this.appendSessionPeerIntent(data);
+	}
+
+	getSessionIdentityDescriptor(): { sessionId: string; path?: string; leafId: string | null } {
+		return { sessionId: this.#sessionId, path: this.#sessionFile, leafId: this.#index.leafId() };
+	}
+
+	getActiveBranchPage(options: { beforeEntryId?: string; limit: number }): {
+		entries: SessionEntry[];
+		nextBeforeEntryId?: string;
+		truncated: boolean;
+		visitCapTruncated: boolean;
+		leafId: string | null;
+	} {
+		const limit = Math.max(1, Math.min(256, Math.trunc(options.limit)));
+		const page = this.#index.boundedPathPage(options.beforeEntryId, limit);
+		return {
+			entries: page.entries.map(entry => ({ ...entry })),
+			nextBeforeEntryId: page.nextBeforeEntryId,
+			truncated: page.visitCapTruncated || page.nextBeforeEntryId !== undefined,
+			visitCapTruncated: page.visitCapTruncated,
+			leafId: this.#index.leafId(),
+		};
+	}
 
 	/**
 	 * Rewrite the session file after in-place entry updates (e.g. pruning old tool
 	 * outputs). Use sparingly.
 	 */
 	async rewriteEntries(): Promise<void> {
-		if (!this.#persist || !this.#sessionFile) return;
 		await this.#rewriteAtomically();
 	}
 
@@ -2230,10 +2992,20 @@ export class SessionManager {
 	 * Create a new session file containing only the path from root to `leafId`.
 	 * Returns the new file path, or undefined when not persisting.
 	 */
-	createBranchedSession(leafId: string): string | undefined {
+	async createBranchedSession(leafId: string): Promise<string | undefined> {
+		const epoch = this.#lifecycleEpoch;
+		this.#assertTransitionEpoch(epoch);
+		const snapshot = this.captureState();
 		const sourceSessionFile = this.#sessionFile;
 		const branchPath = this.getBranch(leafId);
-		if (branchPath.length === 0) throw new Error(`Entry ${leafId} not found`);
+		if (branchPath.length === 0) {
+			this.discardStateSnapshot(snapshot);
+			throw new Error(`Entry ${leafId} not found`);
+		}
+		if (this.#persist) {
+			await this.#drainAndCloseWriter();
+			this.#assertTransitionEpoch(epoch);
+		}
 
 		// Drop label entries from the path; recreate them fresh from the resolved map.
 		const entriesToKeep = branchPath.filter(entry => entry.type !== "label");
@@ -2242,10 +3014,17 @@ export class SessionManager {
 		for (const [targetId, label] of this.#index.labelsInEffect()) {
 			if (keptIds.has(targetId)) labelsToCarry.push({ targetId, label });
 		}
-
+		const plan = currentSessionTransitionPlan();
+		if (plan?.consumed) throw new Error("Session transition plan already consumed");
+		if (plan) plan.consumed = true;
 		const timestamp = nowIso();
-		const newSessionId = mintSessionId();
-		const newSessionFile = path.join(this.#sessionDir, `${fileSafeTimestamp(timestamp)}_${newSessionId}.jsonl`);
+		const newSessionId = plan?.targetSessionId ?? mintSessionId();
+		const newSessionFile =
+			plan?.targetSessionPath ??
+			path.join(this.#sessionDir, `${fileSafeTimestamp(timestamp)}_${newSessionId}.jsonl`);
+		const preparedTargetLease =
+			plan?.targetLease ??
+			(this.#persist ? await this.#trackPreparedLease(SessionWriterLease.acquire(newSessionFile)) : undefined);
 		const header: SessionHeader = {
 			type: "session",
 			version: CURRENT_SESSION_VERSION,
@@ -2271,29 +3050,76 @@ export class SessionManager {
 			parentId = labelEntry.id;
 		}
 
-		this.#header = header;
-		this.#entries = [...entriesToKeep, ...labels];
-		this.#sessionId = newSessionId;
-		this.#sessionName = header.title;
-		this.#titleSource = header.titleSource;
-		this.#titleUpdatedAt = timestamp;
-		this.#hasTitleSlot = true;
-		this.#index.rebuild(this.#entries);
-		this.#artifactManager = null;
-		this.#artifactManagerSessionFile = null;
-		this.#forceFileCreation = this.#persist;
+		let branchTreeLeases: SessionTreeLeaseSet | undefined;
+		try {
+			this.#header = header;
+			this.#entries = [...entriesToKeep, ...labels];
+			this.#sessionId = newSessionId;
+			this.#sessionName = header.title;
+			this.#titleSource = header.titleSource;
+			this.#titleUpdatedAt = timestamp;
+			this.#hasTitleSlot = true;
+			this.#index.rebuild(this.#entries);
+			this.#artifactManager = null;
+			this.#artifactManagerSessionFile = null;
+			if (!this.#persist) {
+				this.#sessionFile = undefined;
+				this.#fileIsCurrent = false;
+				this.#rewriteRequired = false;
+				this.discardStateSnapshot(snapshot);
+				return undefined;
+			}
 
-		if (!this.#persist) {
-			this.#sessionFile = undefined;
-			this.#fileIsCurrent = false;
-			this.#rewriteRequired = false;
-			return undefined;
+			const previousLease = this.#writerLease;
+			const nextLease = preparedTargetLease;
+			if (!nextLease) throw new Error("Persisted branch target has no writer lease");
+			this.#writerLease = nextLease;
+			this.#sessionFile = nextLease.canonicalPath;
+			this.#publicSessionFile = path.resolve(newSessionFile);
+			branchTreeLeases = acquireSessionTreeLeases(
+				sourceSessionFile!,
+				this.#sessionFile,
+				[previousLease, nextLease].filter((lease): lease is SessionWriterLease => !!lease),
+			);
+			this.#treeLeaseSets.add(branchTreeLeases);
+			this.#deferredTransitionLease = previousLease;
+			await this.#prepareAmbientTransitionIntent(this);
+			this.#assertTransitionEpoch(epoch);
+			this.#rewriteSynchronously();
+			this.#assertTransitionEpoch(epoch);
+			if (branchTreeLeases && sourceSessionFile && this.#sessionFile) {
+				await copyForkArtifacts(this.#storage, sourceSessionFile, this.#sessionFile, branchTreeLeases);
+			}
+			await this.#completeAmbientTransitionIntent();
+			this.#assertTransitionEpoch(epoch);
+			this.#deferredTransitionLease?.release();
+			this.#deferredTransitionLease = undefined;
+			if (branchTreeLeases) {
+				branchTreeLeases.release();
+				this.#treeLeaseSets.delete(branchTreeLeases);
+				branchTreeLeases = undefined;
+			}
+			this.#untrackPreparedLease(nextLease);
+			this.discardStateSnapshot(snapshot);
+			this.#rememberBreadcrumb(this.#cwd, this.#publicSessionFile ?? this.#sessionFile);
+			return this.#publicSessionFile;
+		} catch (error) {
+			try {
+				await this.#completeAmbientTransitionIntent("failed");
+			} catch {}
+			if (branchTreeLeases) {
+				branchTreeLeases.release();
+				this.#treeLeaseSets.delete(branchTreeLeases);
+				branchTreeLeases = undefined;
+			}
+			if (this.#writerLease === preparedTargetLease && snapshot.writerLease) await this.restoreStateAsync(snapshot);
+			else this.discardStateSnapshot(snapshot);
+			if (preparedTargetLease && preparedTargetLease !== this.#writerLease) {
+				this.#untrackPreparedLease(preparedTargetLease);
+				preparedTargetLease.release();
+			}
+			throw error;
 		}
-
-		this.#sessionFile = newSessionFile;
-		this.#rewriteSynchronously();
-		this.#rememberBreadcrumb(this.#cwd, newSessionFile);
-		return newSessionFile;
 	}
 
 	/** Resolve the canonical default session directory for a cwd. */
@@ -2335,8 +3161,16 @@ export class SessionManager {
 			cwd: path.resolve(cwd),
 		};
 		const file = path.join(sessionDir, `${fileSafeTimestamp(timestamp)}_${id}.jsonl`);
-		storage.writeTextSync(file, `${serializeTitleSlot({ updatedAt: timestamp })}${JSON.stringify(header)}\n`);
-		return file;
+		const lease = SessionWriterLease.acquire(file);
+		try {
+			storage.writeTextSync(
+				lease.canonicalPath,
+				`${serializeTitleSlot({ updatedAt: timestamp })}${JSON.stringify(header)}\n`,
+			);
+			return file;
+		} finally {
+			lease.release();
+		}
 	}
 
 	/**
@@ -2357,36 +3191,55 @@ export class SessionManager {
 	): Promise<SessionManager> {
 		const dir = sessionDir ?? SessionManager.getDefaultSessionDir(cwd, undefined, storage);
 		const manager = new SessionManager(cwd, dir, true, storage);
-		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
+		let sourceLease: SessionWriterLease | undefined;
+		let sourceTreeLeases: SessionTreeLeaseSet | undefined;
+		try {
+			manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
+			// Keep the source permit through target acquisition and all work derived
+			// from the source snapshot. This prevents a source rewrite/swap between
+			// reading the history and publishing the fork.
+			sourceLease = SessionWriterLease.acquire(sourcePath);
+			sourceTreeLeases = acquireSessionTreeLeases(sourcePath, undefined, [sourceLease]);
+			const sourceEntries = structuredClone(
+				await loadEntriesFromFile(sourceLease.canonicalPath, storage),
+			) as FileEntry[];
+			migrateToCurrentVersion(sourceEntries);
 
-		const sourceEntries = structuredClone(await loadEntriesFromFile(sourcePath, storage)) as FileEntry[];
-		migrateToCurrentVersion(sourceEntries);
-		await resolveBlobRefsInEntries(sourceEntries, manager.#blobs);
-
-		const sourceHeader = sourceEntries.find(entry => entry.type === "session") as SessionHeader | undefined;
-		const history = sourceEntries.filter(entry => entry.type !== "session") as SessionEntry[];
-		manager.#resetToNewSession(
-			{
-				parentSession: sourceHeader?.id,
-				providerPromptCacheKey: sourceHeader?.providerPromptCacheKey ?? sourceHeader?.id,
-			},
-			options?.sessionFile,
-		);
-		manager.#header.title = sourceHeader?.title;
-		manager.#header.titleSource = sourceHeader?.titleSource;
-		manager.#additionalDirectories = (sourceHeader?.additionalDirectories ?? []).filter(d => d !== path.resolve(cwd));
-		manager.#header.additionalDirectories =
-			manager.#additionalDirectories.length > 0 ? manager.#additionalDirectories : undefined;
-		manager.#sessionName = manager.#header.title;
-		manager.#titleSource = manager.#header.titleSource;
-		manager.#titleUpdatedAt = nowIso();
-		manager.#hasTitleSlot = true;
-		manager.#entries = history;
-		manager.#index.rebuild(history);
-		manager.sanitizeLoadedOpenAIResponsesReplayMetadata();
-		manager.#forceFileCreation = true;
-		await manager.#rewriteAtomically();
-		return manager;
+			const sourceHeader = sourceEntries.find(entry => entry.type === "session") as SessionHeader | undefined;
+			const history = sourceEntries.filter(entry => entry.type !== "session") as SessionEntry[];
+			manager.#resetToNewSession(
+				{
+					parentSession: sourceHeader?.id,
+					providerPromptCacheKey: sourceHeader?.providerPromptCacheKey ?? sourceHeader?.id,
+				},
+				options?.sessionFile,
+			);
+			manager.#header.title = sourceHeader?.title;
+			manager.#header.titleSource = sourceHeader?.titleSource;
+			manager.#additionalDirectories = (sourceHeader?.additionalDirectories ?? []).filter(
+				d => d !== path.resolve(cwd),
+			);
+			manager.#header.additionalDirectories =
+				manager.#additionalDirectories.length > 0 ? manager.#additionalDirectories : undefined;
+			manager.#sessionName = manager.#header.title;
+			manager.#titleSource = manager.#header.titleSource;
+			manager.#titleUpdatedAt = nowIso();
+			manager.#hasTitleSlot = true;
+			manager.#entries = history;
+			manager.#index.rebuild(history);
+			manager.sanitizeLoadedOpenAIResponsesReplayMetadata();
+			manager.#forceFileCreation = true;
+			await manager.#rewriteAtomically();
+			return manager;
+		} catch (error) {
+			try {
+				await manager.close();
+			} catch {}
+			throw error;
+		} finally {
+			sourceTreeLeases?.release();
+			sourceLease?.release();
+		}
 	}
 
 	/**
@@ -2400,25 +3253,31 @@ export class SessionManager {
 		storage: SessionStorage = new FileSessionStorage(),
 		options?: { initialCwd?: string; suppressBreadcrumb?: boolean },
 	): Promise<SessionManager> {
-		const loaded = await loadEntriesFromFile(filePath, storage);
-		const header = loaded.find(entry => entry.type === "session") as SessionHeader | undefined;
-		// Resume into the session's recorded cwd only when that directory still
-		// exists. A deleted project dir would make the constructor's #cwd — and the
-		// `setProjectDir` chdir interactive mode runs next — point at (and fail on)
-		// a missing path, so fall back to the launch cwd and anchor /new and /branch
-		// there too, keeping the resumed session where the user already is.
-		const recordedCwd = header?.cwd;
-		const recordedCwdUsable = !!recordedCwd && (await directoryExists(recordedCwd));
-		const cwd = recordedCwdUsable ? recordedCwd : (options?.initialCwd ?? getProjectDir());
-		const dir =
-			sessionDir ??
-			(recordedCwd && !recordedCwdUsable
-				? SessionManager.getDefaultSessionDir(cwd, undefined, storage)
-				: path.dirname(path.resolve(filePath)));
-		const manager = new SessionManager(cwd, dir, true, storage);
-		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
-		await manager.setSessionFile(filePath);
-		return manager;
+		const preparedLease = SessionWriterLease.acquire(filePath);
+		try {
+			const loaded = await loadEntriesFromFile(preparedLease.canonicalPath, storage);
+			const header = loaded.find(entry => entry.type === "session") as SessionHeader | undefined;
+			// Resume into the session's recorded cwd only when that directory still
+			// exists. A deleted project dir would make the constructor's #cwd — and the
+			// `setProjectDir` chdir interactive mode runs next — point at (and fail on)
+			// a missing path, so fall back to the launch cwd and anchor /new and /branch
+			// there too, keeping the resumed session where the user already is.
+			const recordedCwd = header?.cwd;
+			const recordedCwdUsable = !!recordedCwd && (await directoryExists(recordedCwd));
+			const cwd = recordedCwdUsable ? recordedCwd : (options?.initialCwd ?? getProjectDir());
+			const dir =
+				sessionDir ??
+				(recordedCwd && !recordedCwdUsable
+					? SessionManager.getDefaultSessionDir(cwd, undefined, storage)
+					: path.dirname(path.resolve(filePath)));
+			const manager = new SessionManager(cwd, dir, true, storage);
+			manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
+			await manager.setSessionFile(filePath, preparedLease);
+			return manager;
+		} catch (error) {
+			preparedLease.release();
+			throw error;
+		}
 	}
 
 	/**
@@ -2447,13 +3306,13 @@ export class SessionManager {
 	} | null> {
 		let loaded: FileEntry[];
 		try {
-			loaded = await loadEntriesFromFile(filePath, storage);
+			const snapshot = await loadSessionReadOnly(filePath, storage);
+			loaded = [snapshot.header as FileEntry, ...snapshot.entries] as FileEntry[];
 		} catch {
 			return null;
 		}
-		// A missing/empty file has no usable session — nothing to revive from.
 		if (loaded.length === 0) return null;
-		const header = loaded.find(entry => entry.type === "session") as SessionHeader | undefined;
+		const header = loaded[0] as SessionHeader;
 		let init: {
 			systemPrompt: string;
 			task: string;
@@ -2491,7 +3350,8 @@ export class SessionManager {
 	): Promise<SessionManager> {
 		const dir = sessionDir ?? SessionManager.getDefaultSessionDir(cwd, undefined, storage);
 		const resolvedCwd = path.resolve(cwd);
-		const breadcrumb = await readTerminalBreadcrumbEntry();
+		let breadcrumb = await readTerminalBreadcrumbEntry();
+		if (sessionDir !== undefined && breadcrumb?.fresh && !breadcrumb.exists) breadcrumb = null;
 		let chosenSession: string | null | undefined;
 
 		if (breadcrumb) {
@@ -2518,8 +3378,7 @@ export class SessionManager {
 				// gone (worktree move/rename) and this location has no sessions of its
 				// own, re-root the moved session here instead of starting fresh. When an
 				// explicit sessionDir is reused across the move, the stale breadcrumb file
-				// may be the newest entry there; prefer a genuine current-cwd session.
-				let newestInTargetDir = await findMostRecentSession(dir, storage);
+				let newestInTargetDir = await findMostRecentSession(dir, storage, { requireMessages: true });
 				const breadcrumbFile = path.resolve(breadcrumb.sessionFile);
 				const breadcrumbCwdMissing = !fs.existsSync(breadcrumbCwd);
 				const newestIsBreadcrumb = newestInTargetDir ? path.resolve(newestInTargetDir) === breadcrumbFile : false;
@@ -2556,8 +3415,8 @@ export class SessionManager {
 				chosenSession = newestInTargetDir;
 			}
 		}
-
-		if (chosenSession === undefined) chosenSession = await findMostRecentSession(dir, storage);
+		if (chosenSession === undefined)
+			chosenSession = await findMostRecentSession(dir, storage, { requireMessages: true });
 
 		const manager = new SessionManager(cwd, dir, true, storage);
 		if (chosenSession) await manager.setSessionFile(chosenSession);

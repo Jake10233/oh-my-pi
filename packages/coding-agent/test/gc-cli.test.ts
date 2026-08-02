@@ -15,6 +15,11 @@ import {
 	setProjectDir,
 } from "@oh-my-pi/pi-utils";
 import { runCli } from "../src/cli";
+import { SessionWriterLease } from "../src/session/session-writer-lease";
+import {
+	configureSessionWriterLockRootForTests,
+	resetSessionWriterLockRootForTests,
+} from "../src/session/session-writer-lock-root";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 
 let root: string;
@@ -28,6 +33,7 @@ const originalExitCode = process.exitCode;
 beforeEach(async () => {
 	settingsState = beginSettingsTest();
 	root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-gc-"));
+	configureSessionWriterLockRootForTests(root);
 	writes = [];
 	stderrWrites = [];
 	process.exitCode = 0;
@@ -48,7 +54,7 @@ afterEach(async () => {
 	stderrSpy = undefined;
 	process.exitCode = originalExitCode;
 	restoreSettingsTestState(settingsState);
-	settingsState = undefined;
+	resetSessionWriterLockRootForTests();
 	await fs.rm(root, { recursive: true, force: true });
 });
 
@@ -463,6 +469,92 @@ describe("runGcCommand history checkpoint", () => {
 });
 
 describe("runGcCommand cold-session archive", () => {
+	test("skips a contended source or destination without touching either journal", async () => {
+		const source = await writeSession(root, "project", "contended", "complete", { ageDays: 90 });
+		const destination = path.join(root, "archive", "sessions", "project", "contended.jsonl.gz");
+		const sourceText = await Bun.file(source).text();
+
+		const targetLease = SessionWriterLease.acquire(destination);
+		try {
+			const targetResult = await runGcCommand({
+				flags: {
+					agentDir: root,
+					archive: true,
+					coldArchiveAfterDays: 30,
+					retainNewestGlobal: 0,
+					retainNewestPerCwd: 0,
+					apply: true,
+				},
+			});
+			expect(targetResult.archive?.skippedActive).toBe(1);
+			expect(await Bun.file(source).text()).toBe(sourceText);
+			expect(await Bun.file(destination).exists()).toBe(false);
+		} finally {
+			targetLease.release();
+		}
+
+		const sourceLease = SessionWriterLease.acquire(source);
+		try {
+			const sourceResult = await runGcCommand({
+				flags: {
+					agentDir: root,
+					archive: true,
+					coldArchiveAfterDays: 30,
+					retainNewestGlobal: 0,
+					retainNewestPerCwd: 0,
+					apply: true,
+				},
+			});
+			expect(sourceResult.archive?.skippedActive).toBe(1);
+			expect(await Bun.file(source).text()).toBe(sourceText);
+			expect(await Bun.file(destination).exists()).toBe(false);
+		} finally {
+			sourceLease.release();
+		}
+	});
+
+	test("releases source and destination leases after archive success and failure", async () => {
+		const source = await writeSession(root, "project", "release-check", "complete", { ageDays: 90 });
+		const destination = path.join(root, "archive", "sessions", "project", "release-check.jsonl.gz");
+		const success = await runGcCommand({
+			flags: {
+				agentDir: root,
+				archive: true,
+				coldArchiveAfterDays: 30,
+				retainNewestGlobal: 0,
+				retainNewestPerCwd: 0,
+				apply: true,
+			},
+		});
+		expect(success.archive?.archived).toBe(1);
+
+		const sourceLease = SessionWriterLease.acquire(source);
+		const destinationLease = SessionWriterLease.acquire(destination);
+		sourceLease.release();
+		destinationLease.release();
+
+		const failureSource = await writeSession(root, "project", "rollback-check", "complete", { ageDays: 90 });
+		const failureDestination = path.join(root, "archive", "sessions", "project", "rollback-check.jsonl.gz");
+		await fs.mkdir(path.dirname(failureDestination), { recursive: true });
+		await Bun.write(failureDestination, "occupied");
+		const failure = await runGcCommand({
+			flags: {
+				agentDir: root,
+				archive: true,
+				coldArchiveAfterDays: 30,
+				retainNewestGlobal: 0,
+				retainNewestPerCwd: 0,
+				apply: true,
+			},
+		});
+		expect(failure.archive?.archived).toBe(0);
+		const failureSourceLease = SessionWriterLease.acquire(failureSource);
+		const failureDestinationLease = SessionWriterLease.acquire(failureDestination);
+		failureSourceLease.release();
+		failureDestinationLease.release();
+		expect(await Bun.file(failureSource).exists()).toBe(true);
+	});
+
 	test("archives old completed sessions while honoring keep-count and active-status skips", async () => {
 		const archiveMe = await writeSession(root, "project", "archive-me", "complete", { ageDays: 90 });
 		// 60d keeps keep-recent cold-eligible (>30d cutoff) yet unambiguously newer than

@@ -4,7 +4,7 @@ import { CodexSessionStore } from "./codex-session-store";
 import type { ForeignSessionInfo, ForeignSessionSource, ForeignSessionStore } from "./foreign-session-store";
 import type { SessionInfo } from "./session-listing";
 import type { SessionManager } from "./session-manager";
-
+import { FileSessionStorage } from "./session-storage";
 /** Construct the importer for a supported foreign session source. */
 export function createForeignSessionStore(source: ForeignSessionSource): ForeignSessionStore {
 	return source === "claude" ? new ClaudeSessionStore() : new CodexSessionStore();
@@ -48,5 +48,5 @@ export async function persistForeignSession(
 	if (options?.fallbackCwd && !(await directoryExists(imported.getCwd()))) {
 		await imported.moveTo(options.fallbackCwd);
 	}
-	return await imported.persistCopy(options);
+	return await imported.persistCopy(options, new FileSessionStorage());
 }

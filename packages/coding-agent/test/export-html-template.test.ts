@@ -38,7 +38,8 @@ const bundledDependencyStubs: Record<string, string> = {
 	"@oh-my-pi/pi-utils": 'export const APP_NAME = "omp"; export const isEnoent = () => false;',
 	"../../modes/theme/theme":
 		"export const getResolvedThemeColors = async () => ({}); export const getThemeExportColors = async () => ({});",
-	"../../session/session-loader": "export const loadEntriesFromFile = async () => [];",
+	"../../session/session-loader":
+		"export const loadEntriesFromFile = async () => []; export const loadSessionReadOnly = async () => ({ header: {}, entries: [] });",
 	"../../session/session-manager":
 		"export class SessionManager { static async open() { return new SessionManager(); } }",
 	"./args": "export const parseExportArgs = () => undefined;",

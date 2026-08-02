@@ -172,6 +172,7 @@ import {
 	obfuscateProviderContext,
 	type SecretObfuscator,
 } from "../secrets/obfuscator";
+import { AvailableCommandsCache } from "../slash-commands/available-commands";
 import {
 	AUTO_THINKING,
 	type ConfiguredThinkingLevel,
@@ -300,7 +301,9 @@ import type { BuildSessionContextOptions, SessionContext } from "./session-conte
 import { getRestorableSessionModels } from "./session-context";
 import { formatSessionDumpText } from "./session-dump-format";
 import type { BranchSummaryEntry, NewSessionOptions } from "./session-entries";
+import { SessionBusyError } from "./session-errors";
 import { SessionHandoff, type SessionHandoffHost } from "./session-handoff";
+import { currentSessionPeerIntent, type SessionIntentLedger } from "./session-intent-ledger";
 import {
 	COMPACTION_CHECK_NONE,
 	createCodexCompactionContext as createMaintenanceCodexCompactionContext,
@@ -310,6 +313,9 @@ import {
 import { cleanupEmptyMoveSession, type SessionManager } from "./session-manager";
 import { SessionMemory, type SessionMemoryHost } from "./session-memory";
 import { buildSessionMetadata } from "./session-metadata";
+import { type SessionPeerCoreAttachment, type SessionPeerCoreConsumer, SessionPeerHost } from "./session-peer-host";
+import { SessionPeerAttachError, type SessionPeerAttachment, type SessionPeerTransport } from "./session-peer-protocol";
+import { SessionPeerUiBroker, type SessionPeerUiTransitionToken } from "./session-peer-ui";
 import { SessionProviderBoundary, type SessionProviderBoundaryHost } from "./session-provider-boundary";
 import { SessionStatsTracker, type SessionStatsTrackerHost } from "./session-stats";
 import { SessionTools, type SessionToolsHost } from "./session-tools";
@@ -418,6 +424,7 @@ export class AgentSession {
 	readonly configWarnings: string[] = [];
 
 	readonly #models: ModelControls;
+	readonly #availableCommandsCache: AvailableCommandsCache;
 	readonly #tools: SessionTools;
 	readonly #prewalk: PrewalkCoordinator;
 
@@ -432,9 +439,20 @@ export class AgentSession {
 	#unsubscribeAppendOnly?: () => void;
 	#unsubscribeModelRoles?: () => void;
 	/** Last (enable, providerId) tuple resolved by `#syncAppendOnlyContext` — used to skip no-op invalidations. */
-	#lastAppendOnlyResolution?: { enable: boolean; providerId: string | undefined };
 	#eventListeners: AgentSessionEventListener[] = [];
 	#commandMetadataChangedListeners: CommandMetadataChangedListener[] = [];
+	#lastAppendOnlyResolution?: { enable: boolean; providerId: string | undefined };
+	#sessionPeerHost?: SessionPeerHost;
+	#sessionPeerUiBroker?: SessionPeerUiBroker;
+	#sessionIntentLedger?: SessionIntentLedger;
+	#sessionPeerLifecycleEpoch = 0;
+	#sessionGeneration = 0;
+	#journalTransitionActive = false;
+	#journalTransitionBrokerToken: SessionPeerUiTransitionToken | undefined;
+	#journalMutationCount = 0;
+	#journalMutationInvoked = false;
+	#journalMutationOwnerKeys = new Set<string>();
+	#journalInvokedHandleCount = 0;
 
 	/** Messages queued to be included with the next user prompt as context ("asides"). */
 	#pendingNextTurnMessages: CustomMessage[] = [];
@@ -505,6 +523,10 @@ export class AgentSession {
 	// Agent identity (registry id) used for IRC routing and job ownership.
 	#agentId: string | undefined;
 	#agentKind: "main" | "sub" = "main";
+	#eventBus?: AgentSessionConfig["eventBus"];
+	#agentRegistry?: AgentSessionConfig["agentRegistry"];
+	#agentLifecycle?: AgentSessionConfig["agentLifecycle"];
+	#rootAgentRef?: AgentSessionConfig["rootAgentRef"];
 	#providerSessionId: string | undefined;
 	#freshProviderSessionId: string | undefined;
 	#inheritedProviderPromptCacheKey: string | undefined;
@@ -938,6 +960,8 @@ export class AgentSession {
 
 		this.#promptTemplates = config.promptTemplates ?? [];
 		this.#slashCommands = config.slashCommands ?? [];
+		this.#availableCommandsCache = new AvailableCommandsCache(this);
+		this.#availableCommandsCache.setLoadedFileCommands(this.#slashCommands);
 		this.#extensionRunner = config.extensionRunner;
 		this.#customCommands = config.customCommands ?? [];
 		const recoveryHost: TurnRecoveryHost = {
@@ -1172,6 +1196,10 @@ export class AgentSession {
 		this.#streamingEditGuard = new StreamingEditGuard(streamGuardsHost);
 		this.#loopGuards = new LoopGuards(streamGuardsHost);
 		this.#agentId = config.agentId;
+		this.#eventBus = config.eventBus;
+		this.#agentRegistry = config.agentRegistry;
+		this.#agentLifecycle = config.agentLifecycle;
+		this.#rootAgentRef = config.rootAgentRef;
 		this.#agentKind = config.agentKind ?? "main";
 		this.#providerSessionId = config.providerSessionId;
 		this.#inheritedProviderPromptCacheKey =
@@ -1384,6 +1412,7 @@ export class AgentSession {
 			sessionFile: () => this.sessionFile,
 			baseSystemPrompt: () => this.#tools.baseSystemPrompt,
 			assertVibeSessionTransitionAllowed: action => this.#assertVibeSessionTransitionAllowed(action),
+			beginJournalTransition: () => this.beginJournalTransition(),
 			setSkipPostTurnMaintenance: timestamp => {
 				this.#maintenance.skipPostTurnMaintenanceAssistantTimestamp = timestamp;
 			},
@@ -1418,6 +1447,7 @@ export class AgentSession {
 			reattachAdvisorRecorderFeeds: () => this.#advisors.reattachRecorderFeeds(),
 			clearAdvisorCost: () => this.#advisors.clearCost(),
 			syncTodoPhasesFromBranch: () => this.#todo.syncFromBranch(),
+			notifySessionPeerIdentityChanged: () => this.#notifySessionPeerIdentityChanged(),
 		};
 		this.#handoff = new SessionHandoff(handoffHost);
 
@@ -1439,6 +1469,205 @@ export class AgentSession {
 		return this.#asyncJobManager;
 	}
 
+	/** One session-owned intent ledger shared by peer, RPC, and Collab lanes. */
+	get sessionIntentLedger(): SessionIntentLedger {
+		let ledger = this.#sessionIntentLedger;
+		if (!ledger) {
+			ledger = this.sessionManager.createSessionIntentLedger({
+				captureLifecycleEpoch: () => this.captureJournalEpoch(),
+				beginEffect: (input, epoch) =>
+					this.beginJournalMutation(epoch as number, `${input.originSessionId}\0${input.intentId}`),
+				beforeInvoke: () => this.beforeJournalMutationInvoke(),
+			});
+			this.#sessionIntentLedger = ledger;
+		}
+		return ledger;
+	}
+	getOrCreateSessionPeerUiBroker(): SessionPeerUiBroker {
+		if (this.#agentKind === "sub") throw new Error("Session peer UI is unavailable for subagent sessions");
+		let broker = this.#sessionPeerUiBroker;
+		if (!broker) {
+			broker = new SessionPeerUiBroker({
+				originSessionId: this.sessionId,
+				generation: this.#sessionGeneration,
+			});
+			this.#sessionPeerUiBroker = broker;
+		}
+		return broker;
+	}
+
+	#createSessionPeerHost(deps: {
+		agentRegistry: NonNullable<AgentSessionConfig["agentRegistry"]>;
+		lifecycle: NonNullable<AgentSessionConfig["agentLifecycle"]>;
+		eventBus: NonNullable<AgentSessionConfig["eventBus"]>;
+		rootAgentRef: NonNullable<AgentSessionConfig["rootAgentRef"]>;
+	}): SessionPeerHost {
+		return new SessionPeerHost({
+			session: this,
+			sessionManager: this.sessionManager,
+			ledger: this.sessionIntentLedger,
+			uiBroker: this.getOrCreateSessionPeerUiBroker(),
+			agentRegistry: deps.agentRegistry,
+			lifecycle: deps.lifecycle,
+			eventBus: deps.eventBus,
+			rootAgentRef: deps.rootAgentRef,
+		});
+	}
+	attachSessionPeer(transport: SessionPeerTransport): SessionPeerAttachment {
+		if (
+			this.#agentKind === "sub" ||
+			!this.#agentRegistry ||
+			!this.#agentLifecycle ||
+			!this.#eventBus ||
+			!this.#rootAgentRef ||
+			!this.#extensionRunner
+		) {
+			throw new SessionPeerAttachError("capability_unavailable", "Session peer attachment is unavailable");
+		}
+		if (!this.#sessionPeerHost) {
+			this.#sessionPeerHost = this.#createSessionPeerHost({
+				agentRegistry: this.#agentRegistry,
+				lifecycle: this.#agentLifecycle,
+				eventBus: this.#eventBus,
+				rootAgentRef: this.#rootAgentRef,
+			});
+		}
+		return this.#sessionPeerHost.attach(transport);
+	}
+	attachSessionPeerCoreConsumer(consumer: SessionPeerCoreConsumer): SessionPeerCoreAttachment {
+		if (
+			this.#agentKind === "sub" ||
+			!this.#agentRegistry ||
+			!this.#agentLifecycle ||
+			!this.#eventBus ||
+			!this.#rootAgentRef ||
+			!this.#extensionRunner
+		) {
+			throw new SessionPeerAttachError("capability_unavailable", "Session peer attachment is unavailable");
+		}
+		if (!this.#sessionPeerHost) {
+			this.#sessionPeerHost = this.#createSessionPeerHost({
+				agentRegistry: this.#agentRegistry,
+				lifecycle: this.#agentLifecycle,
+				eventBus: this.#eventBus,
+				rootAgentRef: this.#rootAgentRef,
+			});
+		}
+		return this.#sessionPeerHost.attachCoreConsumer(consumer);
+	}
+	get sessionPeerLifecycleEpoch(): number {
+		return this.#sessionPeerLifecycleEpoch;
+	}
+	get sessionGeneration(): number {
+		return this.#sessionGeneration;
+	}
+	captureJournalEpoch(): number {
+		return this.#sessionPeerLifecycleEpoch;
+	}
+	beforeJournalMutationInvoke(expectedEpoch?: number): boolean {
+		return (
+			!this.#isDisposed &&
+			!this.#journalTransitionActive &&
+			(expectedEpoch === undefined || expectedEpoch === this.#sessionPeerLifecycleEpoch)
+		);
+	}
+
+	/** Enter the exclusive identity-transition side of the journal-affinity gate. */
+	beginJournalTransition(): { commit: () => boolean; release: () => void } | undefined {
+		if (this.#isDisposed || this.#journalTransitionActive) return undefined;
+		if (this.#journalInvokedHandleCount > 0) {
+			const intent = currentSessionPeerIntent();
+			const key = intent ? `${intent.originSessionId}\0${intent.intentId}` : undefined;
+			if (
+				this.#journalInvokedHandleCount !== 1 ||
+				!key ||
+				this.#journalMutationOwnerKeys.size !== 1 ||
+				!this.#journalMutationOwnerKeys.has(key)
+			)
+				return undefined;
+		}
+		const intent = currentSessionPeerIntent();
+		const ownerKey = intent ? `${intent.originSessionId}\0${intent.intentId}` : undefined;
+		const broker = this.#sessionPeerUiBroker;
+		const preflight = broker?.preflightTransition(this.#sessionGeneration + 1, this.sessionId, [], ownerKey);
+		if (preflight && !preflight.ok) return undefined;
+		this.#journalTransitionBrokerToken = preflight?.ok ? preflight.token : undefined;
+		this.#journalTransitionActive = true;
+		this.#sessionPeerLifecycleEpoch++;
+		let released = false;
+		let committed = false;
+		return {
+			commit: () => {
+				if (released || committed || this.#isDisposed) return false;
+				committed = true;
+				return this.#journalTransitionActive;
+			},
+			release: () => {
+				if (released) return;
+				released = true;
+				if (preflight?.ok) broker?.rollbackTransition(preflight.token);
+				this.#journalTransitionBrokerToken = undefined;
+				this.#journalTransitionActive = false;
+			},
+		};
+	}
+
+	/** Track an ordinary invoked mutation until its terminal intent marker. */
+	beginJournalMutation(
+		expectedEpoch?: number,
+		ownerKey?: string,
+	): { markInvoked: () => boolean; release: () => void } | undefined {
+		const admissionEpoch = expectedEpoch ?? this.#sessionPeerLifecycleEpoch;
+		if (!this.beforeJournalMutationInvoke(admissionEpoch)) return undefined;
+		this.#journalMutationCount++;
+		let released = false;
+		let invoked = false;
+		return {
+			markInvoked: () => {
+				if (invoked) return true;
+				if (!this.beforeJournalMutationInvoke(admissionEpoch)) return false;
+				invoked = true;
+				this.#journalMutationInvoked = true;
+				this.#journalInvokedHandleCount++;
+				if (ownerKey) this.#journalMutationOwnerKeys.add(ownerKey);
+				return true;
+			},
+			release: () => {
+				if (released) return;
+				released = true;
+				if (invoked) {
+					this.#journalInvokedHandleCount = Math.max(0, this.#journalInvokedHandleCount - 1);
+					if (ownerKey) this.#journalMutationOwnerKeys.delete(ownerKey);
+					invoked = false;
+				}
+				this.#journalMutationCount = Math.max(0, this.#journalMutationCount - 1);
+				if (this.#journalInvokedHandleCount === 0) {
+					this.#journalMutationInvoked = false;
+					this.#journalMutationOwnerKeys.clear();
+				}
+			},
+		};
+	}
+	#notifySessionPeerIdentityChanged(): void {
+		this.#sessionGeneration++;
+		this.#availableCommandsCache.setSessionGeneration(this.sessionManager.getCwd(), this.#sessionGeneration);
+		if (this.#sessionPeerUiBroker && this.#journalTransitionBrokerToken) {
+			const token = this.#journalTransitionBrokerToken;
+			this.#journalTransitionBrokerToken = undefined;
+			if (
+				!this.#sessionPeerUiBroker.commitTransition(token, {
+					generation: this.#sessionGeneration,
+					originSessionId: this.sessionId,
+				})
+			) {
+				throw new SessionBusyError("transition session peer UI");
+			}
+		} else if (this.#sessionPeerUiBroker) {
+			const transitioned = this.#sessionPeerUiBroker.transition(this.#sessionGeneration, this.sessionId);
+			if (!transitioned.ok) throw new SessionBusyError("transition session peer UI");
+		}
+		this.#sessionPeerHost?.notifySessionIdentityChanged();
+	}
 	getAgentId(): string | undefined {
 		return this.#agentId;
 	}
@@ -3487,6 +3716,9 @@ export class AgentSession {
 	 */
 	beginDispose(): void {
 		this.#isDisposed = true;
+		this.#availableCommandsCache.dispose();
+		this.#sessionPeerLifecycleEpoch++;
+		this.#journalTransitionActive = true;
 		this.#memory.cancelLocalMemoryStartup();
 		this.#titleGenerationAbortController.abort();
 		this.#abortAutolearnCapture();
@@ -3496,6 +3728,8 @@ export class AgentSession {
 		this.agent.hasIrcInterrupts = undefined;
 		this.#advisors.stopRuntime();
 		this.#eval.beginDispose();
+		this.#sessionIntentLedger?.beginDispose();
+		this.#sessionPeerHost?.beginDispose();
 	}
 
 	/**
@@ -3591,72 +3825,89 @@ export class AgentSession {
 	}
 
 	async #doDispose(options: AgentSessionDisposeOptions = {}): Promise<void> {
-		this.beginDispose();
-		this.#recordSessionExit(options.reason ?? "dispose");
-		this.#cancelExitRecorder?.();
-		this.#cancelExitRecorder = undefined;
 		try {
-			await emitSessionShutdownEvent(this.#extensionRunner);
-		} catch (error) {
-			logger.warn("Failed to emit session_shutdown event", { error: String(error) });
-		}
-
-		// Stop fallback extension timers before aborting deferred work they could enqueue.
-		this.#fallbackExtensionTimers?.clearAll();
-		this.abortRetry();
-		this.abortCompaction();
-		const postPromptDrain = this.#cancelPostPromptTasks();
-		this.agent.abort();
-		try {
-			await withTimeout(postPromptDrain, 5_000, "Timed out draining post-prompt tasks during dispose");
-		} catch (error) {
-			logger.warn("Post-prompt tasks still draining at dispose deadline", { error: String(error) });
-		}
-		await this.#drainAutolearnCapture();
-		await this.#memory.transition;
-
-		const hindsightState = this.getHindsightSessionState();
-		const mnemopiState = setMnemopiSessionState(this, undefined);
-		const advisorRecorderClosed = this.#advisors.recorderClosed();
-		const results = await Promise.allSettled([
-			this.#disposeOwnedAsyncJobs(),
-			this.#eval.disposeKernels(),
-			this.#releaseOwnedBrowserTabs(this.sessionManager.getSessionId()),
-			this.#releaseOwnedComputerSessions(this.#eval.getKernelOwnerId()),
-			shutdownTinyTitleClient(),
-			this.#disconnectOwnedMcp(),
-			advisorRecorderClosed,
-			hindsightState?.flushRetainQueue() ?? Promise.resolve(),
-			this.#disposeMnemopi(mnemopiState, options.mnemopiConsolidateTimeoutMs),
-		]);
-		for (const result of results) {
-			if (result.status === "rejected") {
-				logger.warn("Session dispose subsystem failed during parallel teardown", {
-					error: String(result.reason),
-				});
+			this.beginDispose();
+			this.#recordSessionExit(options.reason ?? "dispose");
+			this.#cancelExitRecorder?.();
+			this.#cancelExitRecorder = undefined;
+			try {
+				await emitSessionShutdownEvent(this.#extensionRunner);
+			} catch (error) {
+				logger.warn("Failed to emit session_shutdown event", { error: String(error) });
 			}
-		}
 
-		this.#releasePowerAssertion();
-		await cleanupEmptyMoveSession(this.sessionManager, this.#movedFromEmptySessionFile);
-		this.#movedFromEmptySessionFile = undefined;
-		// All teardown branches that can append session entries have settled.
-		await this.sessionManager.close();
-		this.#closeAllProviderSessions("dispose");
-		this.setHindsightSessionState(undefined);
-		hindsightState?.dispose();
-		this.#disconnectFromAgent();
-		if (this.#unsubscribeAppendOnly) {
-			this.#unsubscribeAppendOnly();
-			this.#unsubscribeAppendOnly = undefined;
+			// Stop fallback extension timers before aborting deferred work they could enqueue.
+			this.#fallbackExtensionTimers?.clearAll();
+			this.abortRetry();
+			this.abortCompaction();
+			const postPromptDrain = this.#cancelPostPromptTasks();
+			this.agent.abort();
+			try {
+				await withTimeout(postPromptDrain, 5_000, "Timed out draining post-prompt tasks during dispose");
+			} catch (error) {
+				logger.warn("Post-prompt tasks still draining at dispose deadline", { error: String(error) });
+			}
+			await this.#drainAutolearnCapture();
+			await this.#memory.transition;
+
+			const hindsightState = this.getHindsightSessionState();
+			const mnemopiState = setMnemopiSessionState(this, undefined);
+			const advisorRecorderClosed = this.#advisors.recorderClosed();
+			const results = await Promise.allSettled([
+				this.#disposeOwnedAsyncJobs(),
+				this.#eval.disposeKernels(),
+				this.#releaseOwnedBrowserTabs(this.sessionManager.getSessionId()),
+				this.#releaseOwnedComputerSessions(this.#eval.getKernelOwnerId()),
+				shutdownTinyTitleClient(),
+				this.#disconnectOwnedMcp(),
+				advisorRecorderClosed,
+				hindsightState?.flushRetainQueue() ?? Promise.resolve(),
+				this.#disposeMnemopi(mnemopiState, options.mnemopiConsolidateTimeoutMs),
+			]);
+			for (const result of results) {
+				if (result.status === "rejected") {
+					logger.warn("Session dispose subsystem failed during parallel teardown", {
+						error: String(result.reason),
+					});
+				}
+			}
+
+			this.#releasePowerAssertion();
+			await cleanupEmptyMoveSession(this.sessionManager, this.#movedFromEmptySessionFile);
+			this.#movedFromEmptySessionFile = undefined;
+			// All teardown branches that can append session entries have settled.
+			try {
+				if (this.#sessionPeerHost) {
+					try {
+						await this.#sessionPeerHost.dispose();
+					} catch (error) {
+						logger.warn("Session peer host disposal failed", { error: String(error) });
+					}
+					this.#sessionPeerHost = undefined;
+				} else if (this.#sessionIntentLedger) {
+					await this.#sessionIntentLedger.close(15_000);
+				}
+			} finally {
+				this.#sessionIntentLedger = undefined;
+				this.#sessionPeerUiBroker?.hardAbort();
+				this.#sessionPeerUiBroker = undefined;
+			}
+			this.setHindsightSessionState(undefined);
+			hindsightState?.dispose();
+			this.#disconnectFromAgent();
+			if (this.#unsubscribeAppendOnly) {
+				this.#unsubscribeAppendOnly();
+				this.#unsubscribeAppendOnly = undefined;
+			}
+			if (this.#unsubscribeModelRoles) {
+				this.#unsubscribeModelRoles();
+				this.#unsubscribeModelRoles = undefined;
+			}
+			this.#eventListeners = [];
+		} finally {
+			await this.sessionManager.close();
 		}
-		if (this.#unsubscribeModelRoles) {
-			this.#unsubscribeModelRoles();
-			this.#unsubscribeModelRoles = undefined;
-		}
-		this.#eventListeners = [];
 	}
-
 	#closeAllProviderSessions(reason: string): void {
 		for (const [providerKey, state] of this.#providerSessionState) {
 			try {
@@ -4335,6 +4586,7 @@ export class AgentSession {
 	}
 
 	#assertVibeSessionTransitionAllowed(action: string): void {
+		if (this.#journalMutationInvoked) throw new SessionBusyError(action);
 		if (this.#vibeModeState?.enabled) {
 			throw new Error(`Cannot ${action} while vibe mode is active. Exit vibe mode first.`);
 		}
@@ -4517,6 +4769,7 @@ export class AgentSession {
 	/** Replace file-based slash commands used for prompt expansion. */
 	setSlashCommands(slashCommands: FileSlashCommand[]): void {
 		this.#slashCommands = [...slashCommands];
+		this.#availableCommandsCache.setLoadedFileCommands(this.#slashCommands);
 	}
 
 	/** Custom commands (TypeScript slash commands and MCP prompts) */
@@ -4697,6 +4950,57 @@ export class AgentSession {
 		return this.settings.get("magicKeywords.enabled") && this.settings.get(`magicKeywords.${keyword}`);
 	}
 
+	/**
+	 * Execute one previously advertised slash definition without reparsing a
+	 * slash-prefixed prompt. The dispatcher supplies the catalog-selected
+	 * definition token; identity checks below prevent a stale/replaced object
+	 * from being invoked.
+	 */
+	async dispatchSlashCommand(
+		catalogId: string,
+		commandId: string,
+		rawArguments: string,
+		token: unknown,
+		options?: { streamingBehavior?: "steer" | "followUp" },
+	): Promise<boolean> {
+		if (!catalogId || !commandId || typeof rawArguments !== "string") throw new Error("Invalid command selection");
+		if (!token || typeof token !== "object") throw new Error("Unknown command definition");
+		const definition = token as Record<string, unknown>;
+		const command = definition.command;
+		if (
+			command &&
+			typeof command === "object" &&
+			typeof (command as Record<string, unknown>).execute === "function"
+		) {
+			if (!this.customCommands.some(item => item === token)) throw new Error("Stale command definition");
+			const result = await (command as { execute(args: string[], ctx: ExtensionCommandContext): unknown }).execute(
+				parseCommandArgs(rawArguments),
+				this.#createCommandContext(),
+			);
+			if (typeof result === "string" && result.length > 0) {
+				return this.prompt(result, { streamingBehavior: options?.streamingBehavior });
+			}
+			return false;
+		}
+		if (typeof definition.handler === "function") {
+			const registered = this.#extensionRunner?.getRegisteredCommands().find(item => item === token);
+			if (!registered) throw new Error("Stale command definition");
+			await (definition.handler as (args: string, ctx: ExtensionCommandContext) => Promise<void>)(
+				rawArguments,
+				this.#createCommandContext(),
+			);
+			return false;
+		}
+		if (typeof definition.content === "string") {
+			if (!this.#slashCommands.some(item => item === token)) throw new Error("Stale command definition");
+			const text = rawArguments.trim() ? `${definition.content}\n\n${rawArguments}` : definition.content;
+			return this.prompt(text, { streamingBehavior: options?.streamingBehavior });
+		}
+		if (typeof definition.name === "string" && this.skills.some(item => item === token)) {
+			throw new Error("Skill definitions must be expanded by the dispatcher");
+		}
+		throw new Error("Unsupported command definition");
+	}
 	#createMagicKeywordNotices(text: string): CustomMessage[] {
 		const timestamp = Date.now();
 		const turnBudget = parseTurnBudget(text);
@@ -5194,6 +5498,7 @@ export class AgentSession {
 			ui: noOpUIContext,
 			hasUI: false,
 			cwd: this.sessionManager.getCwd(),
+			attachSessionPeer: transport => this.attachSessionPeer(transport),
 			sessionManager: this.sessionManager,
 			modelRegistry: this.#modelRegistry,
 			model: this.model ?? undefined,
@@ -5253,9 +5558,11 @@ export class AgentSession {
 
 	/** Lazily create the runner-less command-context timer registry (#5664). */
 	#fallbackTimers(): ManagedTimers {
-		this.#fallbackExtensionTimers ??= new ManagedTimers((event, error) =>
-			logger.warn("Extension timer callback threw", { event, error }),
-		);
+		if (!this.#fallbackExtensionTimers) {
+			this.#fallbackExtensionTimers = new ManagedTimers((event, error) =>
+				logger.warn("Extension timer callback threw", { event, error }),
+			);
+		}
 		return this.#fallbackExtensionTimers;
 	}
 
@@ -6015,6 +6322,8 @@ export class AgentSession {
 	 */
 	async newSession(options?: NewSessionOptions): Promise<boolean> {
 		this.#assertVibeSessionTransitionAllowed("start a new session");
+		const journalTransition = this.beginJournalTransition();
+		if (!journalTransition) throw new SessionBusyError("start a new session");
 		const previousSessionFile = this.sessionFile;
 
 		// Emit session_before_switch event with reason "new" (can be cancelled)
@@ -6025,6 +6334,7 @@ export class AgentSession {
 			})) as SessionBeforeSwitchResult | undefined;
 
 			if (result?.cancel) {
+				journalTransition.release();
 				return false;
 			}
 		}
@@ -6056,6 +6366,7 @@ export class AgentSession {
 					additionalDirectories: this.settings.get("workspace.additionalDirectories"),
 				});
 				this.#bash.markSessionTransition(bashTransition);
+				journalTransition.commit();
 				// The new session owns the transcript from here, so the previous
 				// conversation's advisor spend is retired with it. Clearing at the commit
 				// point keeps the status line honest even if a later step below throws.
@@ -6097,13 +6408,14 @@ export class AgentSession {
 					previousSessionFile,
 				});
 			}
-
+			this.#notifySessionPeerIdentityChanged();
 			return true;
 		} finally {
 			if (advisorRecordersDetached) {
 				if (sessionTransitioned) this.#advisors.resetSessionState();
 				else this.#advisors.reattachRecorderFeeds();
 			}
+			journalTransition.release();
 		}
 	}
 
@@ -6117,12 +6429,14 @@ export class AgentSession {
 
 	/**
 	 * Fork the current session, creating a new session file with the exact same state.
-	 * Copies all entries and artifacts to the new session.
+	 * Artifact copying and persistence complete inside SessionManager's transaction.
 	 * Unlike newSession(), this preserves all messages in the agent state.
 	 * @returns true if completed, false if cancelled by hook or not persisting
 	 */
 	async fork(): Promise<boolean> {
 		this.#assertVibeSessionTransitionAllowed("fork the session");
+		const journalTransition = this.beginJournalTransition();
+		if (!journalTransition) throw new SessionBusyError("fork the session");
 		const previousSessionFile = this.sessionFile;
 
 		// Emit session_before_switch event with reason "fork" (can be cancelled)
@@ -6133,6 +6447,7 @@ export class AgentSession {
 			})) as SessionBeforeSwitchResult | undefined;
 
 			if (result?.cancel) {
+				journalTransition.release();
 				return false;
 			}
 		}
@@ -6161,26 +6476,8 @@ export class AgentSession {
 				return false;
 			}
 			this.#bash.markSessionTransition(bashTransition);
+			journalTransition.commit();
 			this.#bash.finishSessionTransition(bashTransition, true);
-
-			// Copy artifacts directory if it exists
-			const oldArtifactDir = forkResult.oldSessionFile.slice(0, -6);
-			const newArtifactDir = forkResult.newSessionFile.slice(0, -6);
-
-			try {
-				const oldDirStat = await fs.promises.stat(oldArtifactDir);
-				if (oldDirStat.isDirectory()) {
-					await fs.promises.cp(oldArtifactDir, newArtifactDir, { recursive: true });
-				}
-			} catch (err) {
-				if (!isEnoent(err)) {
-					logger.warn("Failed to copy artifacts during fork", {
-						oldArtifactDir,
-						newArtifactDir,
-						error: err instanceof Error ? err.message : String(err),
-					});
-				}
-			}
 
 			// Update agent session ID
 			this.#freshProviderSessionId = undefined;
@@ -6200,16 +6497,29 @@ export class AgentSession {
 				});
 			}
 
+			this.#notifySessionPeerIdentityChanged();
 			return true;
 		} finally {
 			if (advisorRecordersDetached) this.#advisors.reattachRecorderFeeds();
+			journalTransition.release();
 		}
 	}
 
-	/** Move the active session and artifacts after enforcing mode transition invariants. */
 	async moveSession(newCwd: string, targetSessionDir?: string): Promise<void> {
 		this.#assertVibeSessionTransitionAllowed("move the session");
-		await this.sessionManager.moveTo(newCwd, targetSessionDir);
+		const journalTransition = this.beginJournalTransition();
+		if (!journalTransition) throw new SessionBusyError("move the session");
+		const before = this.sessionManager.getSessionIdentityDescriptor();
+		try {
+			await this.sessionManager.moveTo(newCwd, targetSessionDir);
+			journalTransition.commit();
+			const after = this.sessionManager.getSessionIdentityDescriptor();
+			if (before.sessionId !== after.sessionId || before.path !== after.path || before.leafId !== after.leafId) {
+				this.#notifySessionPeerIdentityChanged();
+			}
+		} finally {
+			journalTransition.release();
+		}
 	}
 
 	// =========================================================================
@@ -6270,7 +6580,12 @@ export class AgentSession {
 		return this.#models.cycleRoleModels(roleOrder, direction);
 	}
 
+	/** Shared session-owned supported slash-command catalog/cache. */
+	getAvailableCommandsCache(): AvailableCommandsCache {
+		return this.#availableCommandsCache;
+	}
 	/** Lists available models after applying the configured enabled-model filter. */
+
 	getAvailableModels(): Model[] {
 		return this.#models.getAvailableModels();
 	}
@@ -7071,9 +7386,14 @@ export class AgentSession {
 		await this.abort({ goalReason: "internal" });
 		await this.#sessionBeforeSwitchReconciler?.();
 
-		await this.#bash.flushPending();
-		// Flush pending writes before switching so restore snapshots reflect committed state.
-		await this.sessionManager.flush();
+		// A same-file reload is explicitly a disk replay: flushing the manager here
+		// would rewrite the in-memory snapshot over edits that arrived after the
+		// session was opened (for example, a newly persisted model_change), so the
+		// subsequent setSessionFile() would never observe them. Different-session
+		// switches still flush the source before handing it off.
+		if (switchingToDifferentSession) {
+			await this.sessionManager.flush();
+		}
 		const previousSessionState = this.sessionManager.captureState();
 		const bashTransition = this.#bash.beginSessionTransition();
 		// Only same-session reloads compare against the prior context to detect
@@ -7085,6 +7405,7 @@ export class AgentSession {
 		// error-recovery path rebuilds the context on demand from the restored
 		// state instead.
 		const previousSessionContext = switchingToDifferentSession ? undefined : this.buildDisplaySessionContext();
+		const previousIdentityDescriptor = this.sessionManager.getSessionIdentityDescriptor();
 		// switchSession replaces these arrays wholesale during load/rollback, so retaining
 		// the existing message objects is sufficient and avoids structured-clone failures for
 		// extension/custom metadata that is valid to persist but not cloneable.
@@ -7114,6 +7435,8 @@ export class AgentSession {
 		const previousLastCompletedRewind = this.#lastCompletedRewind;
 		const previousRewoundToolResultIds = new Set(this.#rewoundToolResultIds);
 
+		const journalTransition = this.beginJournalTransition();
+		if (!journalTransition) throw new SessionBusyError("switch session");
 		this.agent.clearAllQueues();
 		this.#pendingNextTurnMessages = [];
 		this.#scheduledHiddenNextTurnGeneration = undefined;
@@ -7125,6 +7448,7 @@ export class AgentSession {
 				await this.#advisors.drainAndDetachRecorders();
 			}
 			await this.sessionManager.setSessionFile(sessionPath);
+			journalTransition.commit();
 			this.#bash.markSessionTransition(bashTransition);
 			if (switchingToDifferentSession) {
 				this.#freshProviderSessionId = undefined;
@@ -7267,10 +7591,22 @@ export class AgentSession {
 			if (switchingToDifferentSession) {
 				this.#advisors.restoreCost(await loadAdvisorTranscriptCosts(this.sessionFile));
 			}
+			const nextIdentityDescriptor = this.sessionManager.getSessionIdentityDescriptor();
+			if (
+				previousIdentityDescriptor.sessionId !== nextIdentityDescriptor.sessionId ||
+				previousIdentityDescriptor.path !== nextIdentityDescriptor.path ||
+				previousIdentityDescriptor.leafId !== nextIdentityDescriptor.leafId
+			) {
+				this.#notifySessionPeerIdentityChanged();
+			}
+			// Release the transition guard and rollback retain before handing the
+			// detached writer permit to late Bash results.
+			journalTransition.release();
+			this.sessionManager.discardStateSnapshot(previousSessionState);
 			this.#bash.finishSessionTransition(bashTransition, true);
 			return true;
 		} catch (error) {
-			this.sessionManager.restoreState(previousSessionState);
+			await this.sessionManager.restoreStateAsync(previousSessionState);
 			this.#freshProviderSessionId = previousFreshProviderSessionId;
 			this.#syncAgentSessionId(previousSessionState.sessionId);
 			this.#memory.rekeyForCurrentSessionId();
@@ -7323,6 +7659,7 @@ export class AgentSession {
 				});
 			}
 			this.#bash.finishSessionTransition(bashTransition, false);
+			journalTransition.release();
 			throw error;
 		}
 	}
@@ -7342,10 +7679,13 @@ export class AgentSession {
 		selectedImages: ImageContent[];
 		cancelled: boolean;
 	}> {
+		const journalTransition = this.beginJournalTransition();
+		if (!journalTransition) throw new SessionBusyError("branch the session");
 		const previousSessionFile = this.sessionFile;
 		const selectedEntry = this.sessionManager.getEntry(entryId);
 
 		if (selectedEntry?.type !== "message" || selectedEntry.message.role !== "user") {
+			journalTransition.release();
 			throw new Error("Invalid entry ID for branching");
 		}
 
@@ -7388,8 +7728,9 @@ export class AgentSession {
 				if (!selectedEntry.parentId) {
 					await this.sessionManager.newSession({ parentSession: previousSessionFile });
 				} else {
-					this.sessionManager.createBranchedSession(selectedEntry.parentId);
+					await this.sessionManager.createBranchedSession(selectedEntry.parentId);
 				}
+				journalTransition.commit();
 				this.#bash.markSessionTransition(bashTransition);
 				this.#advisors.clearCost();
 				sessionTransitioned = true;
@@ -7424,12 +7765,14 @@ export class AgentSession {
 
 			this.#advisors.reattachRecorderFeeds();
 			advisorRecordersDetached = false;
+			this.#notifySessionPeerIdentityChanged();
 			return { selectedText, selectedImages, cancelled: false };
 		} finally {
 			if (advisorRecordersDetached) {
 				if (sessionTransitioned) this.#advisors.resetSessionState();
 				else this.#advisors.reattachRecorderFeeds();
 			}
+			journalTransition.release();
 		}
 	}
 
@@ -7437,13 +7780,16 @@ export class AgentSession {
 		question: string,
 		assistantMessage: AssistantMessage,
 	): Promise<{ cancelled: boolean; sessionFile: string | undefined }> {
+		const journalTransition = this.beginJournalTransition();
+		if (!journalTransition) throw new SessionBusyError("branch the session");
 		const previousSessionFile = this.sessionFile;
 		if (!this.sessionManager.getSessionFile()) {
+			journalTransition.release();
 			throw new Error("Cannot branch /btw: session is not persisted");
 		}
-
 		const leafId = this.sessionManager.getLeafId();
 		if (!leafId) {
+			journalTransition.release();
 			throw new Error("Cannot branch /btw: current session has no leaf");
 		}
 
@@ -7454,6 +7800,7 @@ export class AgentSession {
 			this.isGeneratingHandoff ||
 			this.isRetrying
 		) {
+			journalTransition.release();
 			throw new Error("Cannot branch /btw while session maintenance or user work is still running");
 		}
 
@@ -7499,9 +7846,9 @@ export class AgentSession {
 			advisorRecordersDetached = true;
 			await this.#advisors.drainAndDetachRecorders();
 			try {
-				this.sessionManager.createBranchedSession(leafId);
+				await this.sessionManager.createBranchedSession(leafId);
+				journalTransition.commit();
 				this.#bash.markSessionTransition(bashTransition);
-				this.#advisors.clearCost();
 				sessionTransitioned = true;
 			} finally {
 				this.#bash.finishSessionTransition(bashTransition, sessionTransitioned);
@@ -7536,12 +7883,14 @@ export class AgentSession {
 			this.#closeCodexProviderSessionsForHistoryRewrite();
 			advisorRecordersDetached = false;
 
+			this.#notifySessionPeerIdentityChanged();
 			return { cancelled: false, sessionFile: this.sessionFile };
 		} finally {
 			if (advisorRecordersDetached) {
 				if (sessionTransitioned) this.#advisors.resetSessionState();
 				else this.#advisors.reattachRecorderFeeds();
 			}
+			journalTransition.release();
 		}
 	}
 
@@ -7757,6 +8106,8 @@ export class AgentSession {
 			summaryDetails = hookSummary.details;
 		}
 
+		const journalTransition = this.beginJournalTransition();
+		if (!journalTransition) throw new SessionBusyError("navigate session tree");
 		// Determine the new leaf position based on target type
 		let newLeafId: string | null;
 		let editorText: string | undefined;
@@ -7832,11 +8183,13 @@ export class AgentSession {
 			} else {
 				this.sessionManager.branch(newLeafId);
 			}
+			journalTransition.commit();
 			this.#bash.markSessionTransition(bashTransition);
 			branchTransitioned = true;
 		} finally {
 			this.#bash.finishSessionTransition(bashTransition, branchTransitioned);
 		}
+		if (branchTransitioned) this.#notifySessionPeerIdentityChanged();
 
 		// Update agent state — build display context to populate agent messages.
 		const stateContext = this.sessionManager.buildSessionContext();
@@ -7869,6 +8222,7 @@ export class AgentSession {
 				fromExtension: summaryText ? fromExtension : undefined,
 			});
 			const rawContext = this.sessionManager.buildSessionContext();
+			journalTransition.release();
 			return {
 				editorText,
 				editorImages,
@@ -7878,6 +8232,7 @@ export class AgentSession {
 				askReanswerCommitted: isAskReanswerCompletion,
 			};
 		}
+		journalTransition.release();
 		return {
 			editorText,
 			editorImages,

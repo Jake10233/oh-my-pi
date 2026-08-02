@@ -3,7 +3,7 @@ import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { Message, UserMessage } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
-import { visitEntriesFromFileStream } from "../session/session-loader";
+import { reduceEntriesReadOnly } from "../session/session-loader";
 import { SessionManager } from "../session/session-manager";
 
 /**
@@ -58,31 +58,28 @@ export async function loadAdvisorTranscriptCosts(sessionFile: string | undefined
 			dirent.name === ADVISOR_TRANSCRIPT_FILENAME
 				? ""
 				: dirent.name.slice(`${ADVISOR_TRANSCRIPT_STEM}.`.length, -JSONL_SUFFIX.length);
-		let total = 0;
-		let validHeader: boolean | undefined;
 		try {
-			await visitEntriesFromFileStream(path.join(directory, dirent.name), entry => {
-				const isObject = typeof entry === "object" && entry !== null;
-				if (validHeader === undefined) {
-					validHeader = isObject && entry.type === "session" && typeof entry.id === "string";
-					return;
-				}
-				// A syntactically valid but non-object entry (e.g. a bare `null`
-				// line) must cost only itself, not crash entry.type access and
-				// discard everything accumulated for this transcript.
-				if (!validHeader || !isObject || entry.type !== "message") return;
-				const message = entry.message;
-				if (!message || typeof message !== "object" || message.role !== "assistant") return;
-				// One malformed usage block must cost that entry only, not the
-				// whole transcript's total.
-				const total_ = message.usage?.cost?.total;
-				if (typeof total_ === "number" && Number.isFinite(total_)) total += total_;
-			});
+			const state = await reduceEntriesReadOnly(
+				path.join(directory, dirent.name),
+				() => ({ validHeader: undefined as boolean | undefined, total: 0 }),
+				(state, entry) => {
+					const isObject = typeof entry === "object" && entry !== null;
+					if (state.validHeader === undefined) {
+						state.validHeader = isObject && entry.type === "session" && typeof entry.id === "string";
+						return;
+					}
+					if (!state.validHeader || !isObject || entry.type !== "message") return;
+					const message = entry.message;
+					if (!message || typeof message !== "object" || Array.isArray(message)) return;
+					const total_ = (message as { usage?: { cost?: { total?: unknown } } }).usage?.cost?.total;
+					if (message.role === "assistant" && typeof total_ === "number" && Number.isFinite(total_))
+						state.total += total_;
+				},
+			);
+			if (state.total > 0) costs.set(slug, state.total);
 		} catch (err) {
 			logger.debug("advisor transcript cost read failed", { file: dirent.name, err: String(err) });
-			continue;
 		}
-		if (total > 0) costs.set(slug, total);
 	}
 	return costs;
 }

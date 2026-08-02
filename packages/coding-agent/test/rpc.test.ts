@@ -4,14 +4,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentEvent, AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { type AssistantMessage, Effort, type TextContent } from "@oh-my-pi/pi-ai";
-import {
-	type CompactionEntry,
-	type FileEntry,
-	parseSessionEntries,
-	type SessionMessageEntry,
-} from "@oh-my-pi/pi-coding-agent";
-import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
+import { type CompactionEntry, type FileEntry, RpcClient, type SessionMessageEntry } from "@oh-my-pi/pi-coding-agent";
 import type { BashExecutionMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { parseSessionEntries } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { e2eApiKey } from "./utilities";
 

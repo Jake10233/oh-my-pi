@@ -93,7 +93,6 @@ export class InMemoryRelay {
 		this.#guests.set(ws.peerId, ws);
 		this.#host?.deliverControl(JSON.stringify({ t: "peer-joined", peer: ws.peerId }));
 	}
-
 	forward(from: FakeWebSocket, bytes: Uint8Array): void {
 		if (from.role === "host") {
 			const envelope = unpackEnvelope(bytes);

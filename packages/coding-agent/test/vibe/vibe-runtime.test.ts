@@ -26,6 +26,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { loadSessionReadOnly } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import {
 	SessionManager,
 	SessionPersistenceIndeterminateError,
@@ -52,6 +53,13 @@ async function fileExists(file: string): Promise<boolean> {
 		return (await fs.stat(file)).isFile();
 	} catch {
 		return false;
+	}
+}
+async function sameFilePath(left: string, right: string): Promise<boolean> {
+	try {
+		return (await fs.realpath(left)) === (await fs.realpath(right));
+	} catch {
+		return path.resolve(left) === path.resolve(right);
 	}
 }
 
@@ -136,7 +144,7 @@ class SwitchGatedSessionStorage extends FaultInjectingSessionStorage {
 		suffixBytes: number,
 	): Promise<[string, string]> {
 		const gate = this.#readGate;
-		if (gate?.filePath === filePath) {
+		if (gate && (await sameFilePath(gate.filePath, filePath))) {
 			this.#readGate = undefined;
 			gate.started.resolve();
 			await gate.release.promise;
@@ -353,19 +361,13 @@ describe("vibe session registry", () => {
 			if (!artifactsDir) throw new Error("Persisted vibe test requires an artifacts directory");
 			const parentSessionFile = options.sessionFile;
 			if (!parentSessionFile) throw new Error("Persisted vibe test requires a parent session file");
-			const snapshot = await SessionManager.open(parentSessionFile, undefined, undefined, {
-				suppressBreadcrumb: true,
+			const snapshot = await loadSessionReadOnly(parentSessionFile);
+			const actions = snapshot.entries.flatMap(entry => {
+				if (entry.type !== "custom" || typeof entry.data !== "object" || entry.data === null) return [];
+				const data = entry.data as Record<string, unknown>;
+				return data.id === options.id && typeof data.action === "string" ? [data.action] : [];
 			});
-			try {
-				const actions = snapshot.getEntries().flatMap(entry => {
-					if (entry.type !== "custom" || typeof entry.data !== "object" || entry.data === null) return [];
-					const data = entry.data as Record<string, unknown>;
-					return data.id === options.id && typeof data.action === "string" ? [data.action] : [];
-				});
-				expect(actions).toEqual(["spawn", "turn-started"]);
-			} finally {
-				await snapshot.close();
-			}
+			expect(actions).toEqual(["spawn", "turn-started"]);
 			const childSessionFile = await persistWorkerSession({
 				cwd: options.cwd,
 				artifactsDir,
@@ -1708,19 +1710,13 @@ describe("vibe session registry", () => {
 		});
 		await parentManager.flush();
 		expect(await registry.killAll(firstSession)).toBe(1);
-		const killedSnapshot = await SessionManager.open(parentSessionFile, undefined, undefined, {
-			suppressBreadcrumb: true,
+		const killedSnapshot = await loadSessionReadOnly(parentSessionFile);
+		const tombstonedIds = killedSnapshot.entries.flatMap(entry => {
+			if (entry.type !== "custom" || typeof entry.data !== "object" || entry.data === null) return [];
+			const data = entry.data as Record<string, unknown>;
+			return data.action === "tombstone" && typeof data.id === "string" ? [data.id] : [];
 		});
-		try {
-			const tombstonedIds = killedSnapshot.getEntries().flatMap(entry => {
-				if (entry.type !== "custom" || typeof entry.data !== "object" || entry.data === null) return [];
-				const data = entry.data as Record<string, unknown>;
-				return data.action === "tombstone" && typeof data.id === "string" ? [data.id] : [];
-			});
-			expect(tombstonedIds.toSorted()).toEqual(["explicitly-killed", "mode-exited"]);
-		} finally {
-			await killedSnapshot.close();
-		}
+		expect(tombstonedIds.toSorted()).toEqual(["explicitly-killed", "mode-exited"]);
 		parentManager.branch(preKillLeaf);
 
 		parentManager.appendModeChange("none");

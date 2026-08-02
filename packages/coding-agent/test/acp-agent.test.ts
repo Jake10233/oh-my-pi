@@ -1049,6 +1049,7 @@ describe("ACP agent", () => {
 		stored.sessionManager.appendMessage(makeAssistantMessage("reply", "reasoning"));
 		await stored.sessionManager.ensureOnDisk();
 		await stored.sessionManager.flush();
+		await stored.sessionManager.close();
 
 		const loaded = await harness.agent.loadSession({
 			sessionId: stored.sessionId,
@@ -1348,6 +1349,7 @@ describe("ACP agent", () => {
 		});
 		await stored.sessionManager.ensureOnDisk();
 		await stored.sessionManager.flush();
+		await stored.sessionManager.close();
 
 		await harness.agent.loadSession({
 			sessionId: stored.sessionId,
@@ -1416,6 +1418,7 @@ describe("ACP agent", () => {
 		});
 		await stored.sessionManager.ensureOnDisk();
 		await stored.sessionManager.flush();
+		await stored.sessionManager.close();
 
 		await harness.agent.loadSession({
 			sessionId: stored.sessionId,
@@ -1463,6 +1466,7 @@ describe("ACP agent", () => {
 		});
 		await stored.sessionManager.ensureOnDisk();
 		await stored.sessionManager.flush();
+		await stored.sessionManager.close();
 
 		await harness.agent.loadSession({
 			sessionId: stored.sessionId,
@@ -1513,6 +1517,7 @@ describe("ACP agent", () => {
 		});
 		await stored.sessionManager.ensureOnDisk();
 		await stored.sessionManager.flush();
+		await stored.sessionManager.close();
 
 		await harness.agent.loadSession({
 			sessionId: stored.sessionId,
@@ -1617,6 +1622,7 @@ describe("ACP agent", () => {
 		});
 		await stored.sessionManager.ensureOnDisk();
 		await stored.sessionManager.flush();
+		await stored.sessionManager.close();
 
 		await harness.agent.loadSession({
 			sessionId: stored.sessionId,
@@ -2307,6 +2313,13 @@ describe("ACP agent", () => {
 		releaseAbort();
 		await cancelPrompt;
 		finishPrompt();
+		const forked = await harness.agent.unstable_forkSession({
+			sessionId: created.sessionId,
+			cwd: harness.cwdA,
+			mcpServers: [],
+		});
+		expect(forked.sessionId).not.toBe(created.sessionId);
+		await harness.agent.closeSession({ sessionId: forked.sessionId });
 		harness.abortController.abort();
 		await Bun.sleep(0);
 	});

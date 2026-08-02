@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { ADVISOR_TRANSCRIPT_FILENAME, isAdvisorTranscriptName } from "../advisor/transcript-recorder";
-import { SessionManager } from "../session/session-manager";
+import { loadSessionReadOnly } from "../session/session-loader";
 import { persistedVibeChildIds } from "../vibe/runtime";
 import { type AgentRegistry, MAIN_AGENT_ID } from "./agent-registry";
 
@@ -11,16 +11,11 @@ import { type AgentRegistry, MAIN_AGENT_ID } from "./agent-registry";
  * persisted-subagent scan must not register them as plain `sub` refs.
  */
 async function readPersistedVibeChildIds(sessionFile: string): Promise<Set<string>> {
-	let sessionManager: SessionManager;
 	try {
-		sessionManager = await SessionManager.open(sessionFile, undefined, undefined, { suppressBreadcrumb: true });
+		const snapshot = await loadSessionReadOnly(sessionFile);
+		return persistedVibeChildIds(snapshot.entries);
 	} catch {
 		return new Set();
-	}
-	try {
-		return persistedVibeChildIds(sessionManager.getEntries());
-	} finally {
-		await sessionManager.close();
 	}
 }
 

@@ -2856,9 +2856,10 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 			try {
 				({ session } = await awaitAbortable(sessionPromise));
 			} catch (err) {
-				// Abort raced session startup. The session may still resolve later
-				// holding live LSP/MCP child processes — dispose it when it does so
-				// a cancelled subagent cannot leak them.
+				// createAgentSession owns the supplied manager from entry and
+				// closes it on construction rejection. If an abort races a
+				// successful late construction, dispose that transferred session;
+				// never close the manager in this rejection path.
 				void sessionPromise.then(created => created.session.dispose()).catch(() => {});
 				throw err;
 			}
@@ -2869,20 +2870,28 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 			if (sessionFile !== null && worktree === undefined) {
 				// Lifecycle reviver: park closed the JSONL writer, so reopening takes
 				// the single-writer lock cleanly and restores the full message history
-				// (createAgentSession → agent.replaceMessages). Isolated runs are not
-				// resumable (worktree is merged + cleaned) and never get a reviver.
 				reviveSession = async expectedAgentRef => {
 					const reopened = await SessionManager.open(sessionFile, undefined, undefined, {
 						suppressBreadcrumb: true,
 					});
 					if (options.parentArtifactManager) {
-						reopened.adoptArtifactManager(options.parentArtifactManager);
+						try {
+							reopened.adoptArtifactManager(options.parentArtifactManager);
+						} catch (error) {
+							await reopened.close().catch(() => undefined);
+							throw error;
+						}
 					}
-					const { session: revived } = await createAgentSession(
-						buildSubagentSessionOptions(reopened, expectedAgentRef),
-					);
-					installRegistryStatusSync(revived);
-					return revived;
+					let revivedSession: AgentSession | undefined;
+					try {
+						revivedSession = (await createAgentSession(buildSubagentSessionOptions(reopened, expectedAgentRef)))
+							.session;
+						installRegistryStatusSync(revivedSession);
+						return revivedSession;
+					} catch (error) {
+						if (revivedSession) await revivedSession.dispose().catch(() => undefined);
+						throw error;
+					}
 				};
 			}
 

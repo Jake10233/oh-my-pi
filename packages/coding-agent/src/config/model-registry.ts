@@ -1,4 +1,5 @@
 import { execSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import * as path from "node:path";
 import { registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import type {
@@ -781,6 +782,87 @@ export type ResolvedRequestAuth =
 	  }
 	| { ok: false; error: string };
 
+export const CACHED_MODEL_CATALOG_MAX_ENTRIES = 2_048;
+export const CACHED_MODEL_CATALOG_MAX_BYTES = 3 * 1024 * 1024;
+const CACHED_MODEL_CATALOG_ENVELOPE_BYTES = 256;
+const CACHED_MODEL_TEXT_MAX_CHARS = 16_384;
+const CACHED_MODEL_ARRAY_MAX_ENTRIES = 256;
+export interface CachedModelProjection {
+	readonly provider: string;
+	readonly id: string;
+	/** Stable public selector; equal to provider/id and safe to retain across updates. */
+	readonly modelId: string;
+	readonly name: string;
+	readonly contextWindow: number | null;
+	readonly maxTokens: number | null;
+	readonly reasoning: boolean;
+	readonly thinking: readonly string[] | null;
+	readonly input: readonly string[];
+	readonly supportsTools?: boolean;
+}
+
+export interface CachedModelCatalog {
+	/** Stable ID for this exact bounded projection. */
+	readonly modelCatalogId: string;
+	readonly id: string;
+	readonly models: readonly CachedModelProjection[];
+	readonly truncated: boolean;
+}
+
+/**
+ * Project already-loaded models into a bounded, immutable public catalog.
+ * This helper is deliberately synchronous and never resolves credentials or
+ * starts provider discovery.
+ */
+export function buildCachedModelCatalog(models: readonly Model<Api>[]): CachedModelCatalog {
+	const projected: CachedModelProjection[] = [];
+	const hash = createHash("sha256").update('{"models":[');
+	let usedBytes = CACHED_MODEL_CATALOG_ENVELOPE_BYTES;
+	let truncated = models.length > CACHED_MODEL_CATALOG_MAX_ENTRIES;
+	for (const model of models) {
+		if (projected.length >= CACHED_MODEL_CATALOG_MAX_ENTRIES) {
+			truncated = true;
+			break;
+		}
+		const projection = Object.freeze({
+			provider: String(model.provider).slice(0, CACHED_MODEL_TEXT_MAX_CHARS),
+			id: String(model.id).slice(0, CACHED_MODEL_TEXT_MAX_CHARS),
+			modelId: `${model.provider}/${model.id}`.slice(0, CACHED_MODEL_TEXT_MAX_CHARS),
+			name: String(model.name).slice(0, CACHED_MODEL_TEXT_MAX_CHARS),
+			contextWindow: model.contextWindow ?? null,
+			maxTokens: model.maxTokens ?? null,
+			reasoning: model.reasoning,
+			thinking: model.thinking
+				? Object.freeze(
+						model.thinking.efforts
+							.slice(0, CACHED_MODEL_ARRAY_MAX_ENTRIES)
+							.map(value => String(value).slice(0, CACHED_MODEL_TEXT_MAX_CHARS)),
+					)
+				: null,
+			input: Object.freeze(
+				model.input
+					.slice(0, CACHED_MODEL_ARRAY_MAX_ENTRIES)
+					.map(value => String(value).slice(0, CACHED_MODEL_TEXT_MAX_CHARS)),
+			),
+			...(model.supportsTools === undefined ? {} : { supportsTools: model.supportsTools }),
+		});
+		const encoded = JSON.stringify(projection);
+		const bytes = Buffer.byteLength(encoded, "utf8") + (projected.length ? 1 : 0);
+		if (usedBytes + bytes > CACHED_MODEL_CATALOG_MAX_BYTES) {
+			truncated = true;
+			break;
+		}
+		usedBytes += bytes;
+		hash.update(projected.length ? "," : "").update(encoded);
+		projected.push(projection);
+	}
+	hash.update(`],"truncated":${truncated ? "true" : "false"}}`);
+	const modelCatalogId = hash.digest("hex").slice(0, 32);
+	return Object.freeze({ modelCatalogId, id: modelCatalogId, models: Object.freeze(projected), truncated });
+}
+
+export type ModelCatalogUpdatedListener = (catalog: CachedModelCatalog) => void | Promise<void>;
+
 /**
  * Model registry - loads and manages models, resolves API keys via AuthStorage.
  */
@@ -802,11 +884,13 @@ export class ModelRegistry {
 	#configError: ConfigError | undefined = undefined;
 	#modelsConfigFile: ConfigFile<ModelsConfig>;
 	#lastStaticLoadMtime: number | null = null;
+	#cachedCatalog?: CachedModelCatalog;
 	#registeredProviderSources: Set<string> = new Set();
 	#providerDiscoveryStates: Map<string, ProviderDiscoveryState> = new Map();
 	#cacheDbPath?: string;
 	#suppressedSelectors: Map<string, number> = new Map();
 	#backgroundRefresh?: Promise<void>;
+	#catalogUpdatedListeners = new Set<ModelCatalogUpdatedListener>();
 	#lastDiscoveryWarnings: Map<string, string> = new Map();
 	// Runtime extension model overlays — persist across refresh() cycles so that
 	// models registered by extensions survive the model selector's offline reload.
@@ -898,6 +982,7 @@ export class ModelRegistry {
 		this.#reloadStaticModels();
 		this.#suppressedSelectors.clear();
 		await this.#refreshRuntimeDiscoveries(strategy);
+		this.#publishCatalogUpdated();
 	}
 
 	refreshInBackground(strategy: ModelRefreshStrategy = "online-if-uncached"): void {
@@ -920,23 +1005,41 @@ export class ModelRegistry {
 
 	/**
 	 * Wait for any in-flight background model discovery to settle.
-	 *
-	 * Background discovery started by {@link refreshInBackground} is
-	 * fire-and-forget; RPC consumers (e.g. `get_available_models`,
-	 * `set_model`) and deferred `--model` resolution that read the registry
-	 * immediately after session creation can otherwise observe a partial
-	 * catalog before discovery-backed providers have populated `#models`.
-	 * Awaiting the tracked promise ensures the response reflects every
-	 * configured provider once the initial background refresh resolves.
-	 *
-	 * No-op when no refresh is in flight (`#backgroundRefresh` cleared in the
-	 * `finally` of `refreshInBackground` on completion). Resolves immediately
-	 * in that case so already-warm sessions are unaffected. Discovery errors
-	 * remain swallowed by `refreshInBackground`'s existing `.catch`.
+	 * Cache-only consumers must not call this method.
 	 */
 	async awaitBackgroundRefresh(): Promise<void> {
-		if (this.#backgroundRefresh) {
-			await this.#backgroundRefresh;
+		if (this.#backgroundRefresh) await this.#backgroundRefresh;
+	}
+
+	/** Return a bounded cache-only catalog; never starts provider work. */
+	getCachedModelCatalog(): CachedModelCatalog {
+		if (!this.#cachedCatalog) this.#cachedCatalog = buildCachedModelCatalog(this.getAvailable());
+		return this.#cachedCatalog;
+	}
+
+	subscribeCatalogUpdated(listener: ModelCatalogUpdatedListener): () => void {
+		this.#catalogUpdatedListeners.add(listener);
+		return () => this.#catalogUpdatedListeners.delete(listener);
+	}
+
+	#publishCatalogUpdated(): void {
+		this.#cachedCatalog = buildCachedModelCatalog(this.getAvailable());
+		const catalog = this.#cachedCatalog;
+		for (const listener of [...this.#catalogUpdatedListeners]) {
+			try {
+				const result = listener(catalog);
+				if (result && typeof (result as Promise<void>).then === "function") {
+					void (result as Promise<void>).catch(error =>
+						logger.warn("model catalog listener rejected", {
+							error: error instanceof Error ? error.message : String(error),
+						}),
+					);
+				}
+			} catch (error) {
+				logger.warn("model catalog listener threw", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
 		}
 	}
 
@@ -960,6 +1063,7 @@ export class ModelRegistry {
 		if (otherRuntimeProviderIds.size > 0) {
 			await this.#refreshRuntimeDiscoveries("online-if-uncached", otherRuntimeProviderIds);
 		}
+		this.#publishCatalogUpdated();
 	}
 
 	/**
@@ -1051,30 +1155,31 @@ export class ModelRegistry {
 
 	#reloadStaticModels(): void {
 		const currentMtime = this.#modelsConfigFile.getMtimeMs();
-		if (currentMtime !== null && currentMtime === this.#lastStaticLoadMtime) {
-			// Models config unchanged since last load; reloading would be redundant.
-			return;
-		}
+		if (currentMtime !== null && currentMtime === this.#lastStaticLoadMtime) return;
+		const previouslyLoaded = this.#models;
 		this.#modelsConfigFile.invalidate();
 		this.#customProviderApiKeys.clear();
 		this.#keylessProviders.clear();
 		this.#discoverableProviders = [];
-		// Drop config-sourced apiKeys from AuthStorage before reload; entries
-		// removed from models.yml must actually disappear from the resolver, not
-		// linger from the previous parse. The post-load setters below repopulate.
 		this.authStorage.clearConfigApiKeys();
-		// Restore runtime API keys before #loadModels — survives because
-		// #loadModels only calls .set() on #customProviderApiKeys, never reassigns it.
-		for (const [k, v] of this.#runtimeProviderApiKeys) {
-			this.#installProviderApiKey(k, v);
-		}
+		for (const [k, v] of this.#runtimeProviderApiKeys) this.#installProviderApiKey(k, v);
 		this.#providerOverrides.clear();
 		this.#modelOverrides.clear();
 		this.#configError = undefined;
 		this.#providerDiscoveryStates.clear();
 		this.#loadModels();
+		// Keep dynamically loaded/cache-backed models visible during an offline
+		// static reload; a later provider refresh replaces them authoritatively.
+		const present = new Set(this.#models.map(model => `${model.provider}\0${model.id}`));
+		for (const model of previouslyLoaded) {
+			const key = `${model.provider}\0${model.id}`;
+			if (!present.has(key)) {
+				this.#models.push(model);
+				present.add(key);
+			}
+		}
+		this.#cachedCatalog = undefined;
 	}
-
 	/**
 	 * Get any error from loading custom models config (undefined if no error).
 	 */

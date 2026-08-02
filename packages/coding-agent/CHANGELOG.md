@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the exact-v2 `SessionPeer` extension API for attaching a byte transport to the running `AgentSession`, with bounded snapshots, replay, history, command/intent handling, subagent control, and shared extension-UI arbitration.
+
+### Changed
+
+- Session journals now use a kernel-backed cross-process writer lease across create, resume, transition, fork, move, handoff, and shutdown paths; explicit read-only loading remains available for catalog and history consumers.
+
 ## [17.2.1] - 2026-07-30
 
 ### Added

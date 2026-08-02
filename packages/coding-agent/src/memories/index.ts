@@ -5,7 +5,7 @@ import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { type ApiKey, completeSimple, Effort, type Model } from "@oh-my-pi/pi-ai";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
-import { getAgentDbPath, getMemoriesDir, isEnoent, logger, parseJsonlLenient, prompt } from "@oh-my-pi/pi-utils";
+import { getAgentDbPath, getMemoriesDir, isEnoent, logger, prompt } from "@oh-my-pi/pi-utils";
 
 import type { ModelRegistry } from "../config/model-registry";
 import { getModelMatchPreferences, resolveModelRoleValue } from "../config/model-resolver";
@@ -17,6 +17,7 @@ import readPathTemplate from "../prompts/memories/read-path.md" with { type: "te
 import stageOneInputTemplate from "../prompts/memories/stage_one_input.md" with { type: "text" };
 import stageOneSystemTemplate from "../prompts/memories/stage_one_system.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
+import { readForeignJsonRecords } from "../session/foreign-session-jsonl";
 import {
 	claimStage1Jobs,
 	clearMemoryData as clearMemoryDataInDb,
@@ -406,6 +407,7 @@ async function runPhase1(options: MemoryStartupOptions): Promise<void> {
 				modelMaxTokens: computeModelTokenBudget(phase1Model, config),
 				config,
 				metadata: session.agent?.metadataForProvider(phase1Model.provider),
+				signal: options.signal,
 			});
 			if (!isMemoryStartupActive(options)) return;
 
@@ -638,6 +640,10 @@ function markPhase2FailureWithFallback(
 	}
 }
 
+const MAX_MEMORY_THREAD_FILE_BYTES = 64 * 1024 * 1024;
+const MAX_MEMORY_THREAD_LINES = 100_000;
+const MAX_MEMORY_STAGE1_RECORDS = 100_000;
+
 async function collectThreads(session: AgentSession, currentThreadId?: string): Promise<MemoryThread[]> {
 	const sessionDir = session.sessionManager.getSessionDir();
 	const files = await fs.readdir(sessionDir);
@@ -652,29 +658,23 @@ async function collectThreads(session: AgentSession, currentThreadId?: string): 
 			continue;
 		}
 		let cwd = "";
-		let id = name.slice(0, -6);
+		let id: string | undefined;
 		try {
-			const fileText = await Bun.file(fullPath).text();
-			let sawTitleSlot = false;
-			for (const rawLine of fileText.split(/\r?\n/)) {
-				const line = rawLine.trim();
-				if (!line) continue;
-				const parsed = parseJsonlLenient<Record<string, unknown>>(line);
-				const header = Array.isArray(parsed) && parsed.length > 0 ? parsed[0] : undefined;
-				if (!sawTitleSlot && header?.type === "title") {
-					sawTitleSlot = true;
-					continue;
-				}
-				if (header?.type === "session") {
-					if (typeof header.cwd === "string") cwd = header.cwd;
-					if (typeof header.id === "string") id = header.id;
-				}
+			for await (const { value: candidate } of readForeignJsonRecords(fullPath, {
+				maxBytes: MAX_MEMORY_THREAD_FILE_BYTES,
+				maxLines: MAX_MEMORY_THREAD_LINES,
+				maxRecordBytes: 256 * 1024,
+			})) {
+				if (candidate.type === "title") continue;
+				if (candidate.type !== "session") break;
+				if (typeof candidate.cwd === "string") cwd = candidate.cwd;
+				if (typeof candidate.id === "string" && candidate.id.length > 0) id = candidate.id;
 				break;
 			}
 		} catch {
-			// ignore malformed session files
+			continue;
 		}
-
+		if (!id) continue;
 		if (currentThreadId && id === currentThreadId) continue;
 		threads.push({
 			id,
@@ -701,20 +701,15 @@ function shouldPersistResponseItemForMemories(message: AgentMessage): boolean {
 	return false;
 }
 
-function extractPersistableMessages(payload: string): AgentMessage[] {
-	const rows = parseJsonlLenient(payload);
-	if (!Array.isArray(rows)) return [];
+function extractPersistableMessagesFromRows(rows: unknown[]): AgentMessage[] {
 	const messages: AgentMessage[] = [];
 	for (const row of rows) {
 		if (!row || typeof row !== "object") continue;
 		const entry = row as Record<string, unknown>;
-		if (entry.type !== "message") continue;
-		const maybeMessage = entry.message;
-		if (!maybeMessage || typeof maybeMessage !== "object") continue;
-		const message = maybeMessage as AgentMessage;
-		if (shouldPersistResponseItemForMemories(message)) {
-			messages.push(message);
-		}
+		if (entry.type !== "message" || !entry.message || typeof entry.message !== "object") continue;
+		const message = entry.message as AgentMessage;
+		if (shouldPersistResponseItemForMemories(message)) messages.push(message);
+		if (messages.length >= MAX_MEMORY_STAGE1_RECORDS) break;
 	}
 	return messages;
 }
@@ -726,6 +721,7 @@ async function runStage1Job(options: {
 	modelMaxTokens: number;
 	config: MemoryRuntimeConfig;
 	metadata?: Record<string, unknown>;
+	signal?: AbortSignal;
 }): Promise<
 	| {
 			kind: "output";
@@ -737,8 +733,17 @@ async function runStage1Job(options: {
 > {
 	const { claim, model, apiKey, modelMaxTokens, config } = options;
 	try {
-		const rolloutRaw = await Bun.file(claim.rolloutPath).text();
-		const persisted = extractPersistableMessages(rolloutRaw);
+		const rows: unknown[] = [];
+		for await (const { value } of readForeignJsonRecords(claim.rolloutPath, {
+			signal: options.signal,
+			maxBytes: MAX_MEMORY_THREAD_FILE_BYTES,
+			maxLines: MAX_MEMORY_THREAD_LINES,
+			maxRecordBytes: 256 * 1024,
+		})) {
+			rows.push(value);
+			if (rows.length >= MAX_MEMORY_STAGE1_RECORDS) break;
+		}
+		const persisted = extractPersistableMessagesFromRows(rows);
 		const serializedItems = JSON.stringify(persisted);
 		const budgetTokens = Math.min(
 			config.phase1InputTokenLimit,
